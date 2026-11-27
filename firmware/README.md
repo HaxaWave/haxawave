@@ -19,16 +19,22 @@ at its top.
   lists emptied by `build.sh` (`config/*/ms/compress.lst`) no code is
   compressed.
 - **`0003-88mib-physical-pool`**: the physical pool grows to 88 MiB
-  (`cust_config.xml`), matching the 88 MiB modem region of the kernel in
-  `../pmos`.
+  (`cust_config.xml`), matching the 88 MiB of the modem region the kernel
+  reserves for the image in `../pmos`. Not needed by the sample stream any
+  more (its ring lives in the hotpatch worker thread's own region, `../hotpatch`);
+  it stays for development.
 - **`0004-soc-id-msm8916`**: the chip reports SoC id 0x2000 (MSM8916)
   (`config/8936.genns/ms/image_cfg.xml`).
 - **`0006-rfc-lte-grfc-pa-only-with-pa-on`**: the generic power amplifier
   switched by GRFC lines (RF control pins of the modem chip) is added only to
   LTE bands that have a `PA_ON` signal (`rfc_lte.cpp`).
-- **`0007-rf-sandbox-task`**: the `rf_sandbox` task through which the host runs
-  code on the modem DSP (`rfa/rf/task/common/`), and a writable IMEM mapping for
-  its address table (`config/8916/ms/cust_config.xml`).
+- **`0007-rf-sandbox-task`**: the `rf_sandbox` task through which the host can
+  run code on the modem DSP at any time (`rfa/rf/task/common/`), and a writable
+  IMEM mapping for its address table (`config/8916/ms/cust_config.xml`). The
+  sample stream no longer depends on it: it runs on the hotpatch worker thread
+  (`../hotpatch`) on this firmware as on the stock one. The task stays for
+  development - it can start that thread without a modem restart
+  (`hotpatch-apply --via-sandbox`) - and the patches are not changed here.
 - **`0008-rfc-china-v2-real-hardware-data`**: the `china_v2` RF card lists
   devices (an ASM front-end module and extra tuners) that this board does not
   carry; its device list, device counts and GSM receive ports are matched to
@@ -57,6 +63,13 @@ acknowledged (a liveness check). Memory and register access is not part of the
 task: the AP reads and writes memory through `/dev/mem`, and code that has to
 touch DSP-side registers is itself a program run through `cmd = 29` (see
 `../sdr/dsp`).
+
+**Since 2026-11-29 the sample stream does not use the task**: `sdrd` runs its
+DSP programs on the hotpatch worker thread (`../hotpatch`), which speaks the same
+control-block protocol and exists on the stock firmware too. The task's remaining
+role is development: `hotpatch-apply --via-sandbox` uses its `CALL_FN` to start
+that thread on this firmware without the FTM hook and without a modem restart,
+and early experiments with DSP code can still go through it directly.
 
 The task sleeps on a non-deferrable timer (`timer_non_defer_group`).
 `rex_sleep()` uses a deferrable timer, which only fires when something else

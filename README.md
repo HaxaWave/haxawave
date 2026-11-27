@@ -45,9 +45,11 @@ not Android: see the [chapter below](#why-nura-and-not-android)).
   builds on it, but with a different goal: new uses of the radio for the owner
   of the phone.
 - The approach chosen here is to run **custom code on the modem's Hexagon DSP**:
-  a small patch to the modem firmware adds one task that calls code supplied by
-  the application processor (the Linux side of the phone). Everything else is
-  ordinary software.
+  a small worker thread there calls code supplied by the application processor
+  (the Linux side of the phone). The thread is started at runtime into a
+  running modem (`hotpatch/`), on the stock firmware as well as on a build of
+  our own; nothing in the firmware has to be changed for it. Everything else
+  is ordinary software.
 - The Hexagon can do far more than hand out IQ samples. Much of the baseband
   processing of a Qualcomm modem runs as software on it, next to dedicated
   hardware. This generation has vector coprocessors (VPE) with their own
@@ -130,16 +132,20 @@ the screen comes from the phone's own modem.
   image must have a signature block in the right format, but the signature
   itself is not verified; only the hashes of the image segments are checked, and
   the build computes them. This is what made this work possible on this phone.
-- Porting to another phone needs at least its own device tree for the 88 MiB
+- Porting to another phone needs at least its own device tree for the 96 MiB
   modem region and adapted scripts in `pmos/`. Whether a phone accepts a custom
-  modem image has only been verified on the Wileyfox Swift.
+  modem image has only been verified on the Wileyfox Swift; the stock image of
+  another phone has other addresses and needs its own manifest
+  (`hotpatch/README.md`).
 
 ## How it works
 
-1. **A task that runs your code.** The patch adds the task `rf_sandbox` to the
-   modem firmware. Its only job is to call code that the application processor
-   writes into a small executable scratch area of the modem, and to report the
-   result back.
+1. **A thread that runs your code.** `hotpatch/` writes a small thread into a
+   running modem's RAM and starts it through an FTM diagnostic command - on the
+   stock firmware, nothing is changed in the firmware. Its only job is to call
+   code that the application processor writes into a small executable scratch
+   area of the modem, and to report the result back. (A custom firmware build
+   with the `rf_sandbox` task, `firmware/`, is still there for development.)
 2. **The loaded code copies the samples.** The SDR program (`sdr/dsp/mcdma.c`)
    runs on the Hexagon in a loop. It watches the write position of the
    receiver's sample writer and, for every completed block of 1280 samples, asks
@@ -176,10 +182,11 @@ task any more.
   built and even be forced to run on this phone - even though the phone was
   released later.
 - The Factory Test Mode (FTM) exists and gives manual control of the receiver.
-- A good way to run your own code on the phone is to add a tiny new task that
-  runs code supplied by the AP. In HaxaWave the task is called `rf_sandbox`. It
-  is created when QuRT (the Hexagon's operating system) boots. It is not known
-  whether tasks can be created after QuRT has booted.
+- A good way to run your own code on the phone is a tiny task that runs code
+  supplied by the AP. HaxaWave started with one built into a custom firmware
+  (`rf_sandbox`); tasks can also be created after QuRT (the Hexagon's operating
+  system) has booted, from an FTM command handler, and that is what the
+  hotpatch does on the stock firmware.
 - Finding the samples (described above): the 20-bit float format with 8-bit I
   and Q and a shared 4-bit exponent was unusual and had to be worked out from
   the data.
@@ -227,7 +234,8 @@ tunes the WTR4905 and configures the receiver front end when the factory test
 mode is asked to receive on a channel. The DSP program of HaxaWave then copies
 every finished block of the ring with the modem's DMA engine (MCDMA) to a ring
 buffer in DDR, from where `sample_server` sends it to the PC. (The scratch area
-of the `rf_sandbox` task holds only this program, not the samples.)
+the hotpatch thread calls programs from holds only this program, not the
+samples.)
 
 **Who normally uses the samples** _(assumed)_. In normal operation the layer-1
 firmware of the active radio technology (for LTE: the closed `lte_LL1` part of
@@ -257,7 +265,11 @@ phone, or run
 - **[`pmos/`](pmos/README.md)**: Nura image with a slightly patched kernel and
   the modem diagnostic port
 - **[`firmware/`](firmware/README.md)**: builds the modem firmware (with the
-  `rf_sandbox` task) and installs it on the phone
+  `rf_sandbox` task) and installs it on the phone - optional for the stream,
+  which runs on the stock firmware too; the receiver tables are still read from
+  a build
+- **[`hotpatch/`](hotpatch/README.md)**: the worker thread on the modem DSP,
+  for the firmware the phone runs (the stock image or the custom build)
 - **[`sdr/`](sdr/README.md)**: `sdrd` and `sample_server` on the phone, the DSP
   programs, and the SoapySDR driver for the PC
 
@@ -279,9 +291,11 @@ bash sdr/install.sh WORK
 # 4. run any SoapySDR application, device "driver=qcom" (see sdr/README.md, "Run")
 ```
 
-After a reboot the phone runs the stock modem firmware. `sdrd` loads the custom
-firmware by itself when a client starts a stream (the first start takes about 20
-s). `bash sdr/start.sh --switch` does the same in advance and checks the chain.
+After a reboot the phone runs the stock modem firmware, and that is enough:
+`hotpatch-apply` (run by the service before `sdrd` starts) puts the worker
+thread on it, restarting the modem once (about 20 s). `sdrd` no longer switches
+firmware; `bash sdr/start.sh --switch` loads the custom firmware in advance and
+checks the chain.
 
 ## Limitations
 
