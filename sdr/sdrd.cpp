@@ -101,6 +101,10 @@ static const u32 BASE_VA = 0xC0000000u;
 static const u64 SB_IMEM_TABLE_PA = 0x08600F00u;
 static const u32 SB_IMEM_MAGIC = 0x52464253u, SB_IMEM_VERSION = 1; // "SBFR"
 static const u32 SB_CTRL_MAGIC = 0x58424452u;                      // "RDBX"
+// IMEM table published by the hotpatch worker thread (hotpatch/entry.c).
+// Sits right after the rf_sandbox table.  Same layout as the SBFR table.
+static const u64 HP_IMEM_TABLE_PA = 0x08600F40u;
+static const u32 HP_IMEM_MAGIC = 0x48544348u;                       // "HTCH"
 // words of the rf_sandbox control block (rf_sandbox_task.h)
 enum { SB_MAGIC = 0, SB_SEQ = 1, SB_ACK = 2, SB_CMD = 3, SB_STATUS = 6, SB_RESULT = 7, SB_PERIOD_MS = 9, SB_DATA = 10 };
 static const u32 SB_CMD_CALL_FN    = 29;
@@ -165,13 +169,25 @@ static bool sandbox_init()
         return false;
     }
     u32 t[6];
-    if (!mem_read(SB_IMEM_TABLE_PA, t, sizeof t) || t[0] != SB_IMEM_MAGIC || t[1] != SB_IMEM_VERSION)
-        return false;
+    // prefer the hotpatch table (hotpatch/entry.c) over the rf_sandbox table:
+    // it is published independently and does not rely on taking over the
+    // rf_sandbox table's ctrl word
+    bool hotpatch = mem_read(HP_IMEM_TABLE_PA, t, sizeof t) &&
+                    t[0] == HP_IMEM_MAGIC && t[1] == SB_IMEM_VERSION;
+    if (!hotpatch) {
+        if (!mem_read(SB_IMEM_TABLE_PA, t, sizeof t) ||
+            t[0] != SB_IMEM_MAGIC || t[1] != SB_IMEM_VERSION)
+            return false;
+    }
     g_ctrl_va    = t[2];
     g_scratch_va = t[3];
     g_counter_va = t[4];
     g_ctrl_pa    = phys(g_ctrl_va);
-    return rd32pa(g_ctrl_pa + 4 * SB_MAGIC) == SB_CTRL_MAGIC;
+    if (rd32pa(g_ctrl_pa + 4 * SB_MAGIC) != SB_CTRL_MAGIC)
+        return false;
+    if (hotpatch)
+        logf_("using hotpatch worker thread");
+    return true;
 }
 struct Ctrl {
     u32 w[26];
