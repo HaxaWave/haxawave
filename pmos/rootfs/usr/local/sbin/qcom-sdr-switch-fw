@@ -1,14 +1,15 @@
 #!/bin/sh
 # SPDX-FileCopyrightText: 2026 Piotr Krysik
 # SPDX-License-Identifier: GPL-3.0-only
-# qcom-sdr-switch-fw custom [force]|stock|status   (run as root)
+# qcom-sdr-switch-fw custom [force]|stock|running|status   (run as root to switch)
 #
 #   custom  load the firmware image from FW_DIR (/etc/qcom-sdr/modem-fw.conf, default /var/lib/qcom-sdr/modem)
 #           into the modem: stop the modem remoteproc, replace the firmware files, start it again
 #           (nothing is done when the custom firmware is already running, e.g. loaded at boot by qcom-sdr-modem-fw.service;
 #           "custom force" restarts the modem anyway, to load a freshly installed image)
 #   stock   go back to the firmware from the modem partition
-#   status  show the modem state and which firmware is selected
+#   running  print which firmware the modem was started from (stock|custom): the image files its loader holds
+#   status  show the modem state, which firmware is selected, and which one sdrd works with
 #
 # Only the tmpfs directory used by msm-firmware-loader is changed; nothing on flash is modified, and a reboot always
 # returns to the stock firmware (unless qcom-sdr-modem-fw.service is enabled).
@@ -38,10 +39,17 @@ wait_state() {   # wait_state WANTED SECONDS
 selected() {
   if [ "$(readlink "$DST/modem.mdt" 2>/dev/null)" = "$STOCK/modem.mdt" ]; then echo stock; else echo custom; fi
 }
+sdrd_fw() {   # the firmware the sample service works with (qcom-sdr-sdrd-fw); stock when nothing is configured
+  v=$(sed -n 's/^FIRMWARE=//p' /etc/qcom-sdr/sdrd.conf 2>/dev/null | head -1)
+  echo "${v:-stock}"
+}
 
 case "${1:-status}" in
+  running)
+    selected
+    ;;
   status)
-    echo "modem: $(state), firmware files: $(selected)"
+    echo "modem: $(state), firmware: $(selected), sdrd works with: $(sdrd_fw)"
     ;;
   custom)
     [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
@@ -68,6 +76,6 @@ case "${1:-status}" in
     echo "stock firmware running"
     ;;
   *)
-    echo "usage: $0 custom|stock|status" >&2; exit 2
+    echo "usage: $0 custom [force]|stock|running|status" >&2; exit 2
     ;;
 esac

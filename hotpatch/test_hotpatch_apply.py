@@ -201,8 +201,10 @@ def main():
     check(rc == 0 and sim.restart_calls == 0 and hp.read_state(m) is None, "--dry-run writes nothing, restarts nothing")
 
     print("[2] the FTM launch: deploy (entry, stub, region, IAT), trigger, verify, state file")
+    sim.put(REGION_PA + int(th["ring_off"], 16), 0x32534843, 1)   # a copy program's block left by a dead modem
     rc = run(sim, "--dir", d1, "--keep-service")
     check(rc == 0, "apply: exit 0")
+    check(sim.rd(REGION_PA + int(th["ring_off"], 16)) == 0, "the dead copy program's block magic is cleared")
     r, b = m["resolved"], m["built"]
     entry = open(os.path.join(d1, "ftm_thread_entry.bin"), "rb").read()
     stub = open(os.path.join(d1, "ftm_thread_stub.bin"), "rb").read()
@@ -302,6 +304,20 @@ def main():
         check(False, "unexpected exit %s" % e)
     rc = run(sim, "--dir", d2, "--keep-service")
     check(rc == 1, "apply with --dir of a non-matching manifest: refuses")
+
+    print("[7] --no-restart: a caller that has just restarted the modem itself")
+    sim.load_firmware()
+    if os.path.exists(th["state_file"]):
+        os.remove(th["state_file"])
+    sim.thread = "dead"
+    restarts = sim.restart_calls
+    rc = run(sim, "--dir", d1, "--no-restart", "--keep-service")
+    check(rc == 0 and sim.restart_calls == restarts and hp.read_state(m) is not None,
+          "deployed and verified without a modem restart; state file written")
+    sim.modem = "offline"
+    rc = run(sim, "--dir", d1, "--no-restart", "--keep-service")
+    check(rc == 1, "modem not running: refuses")
+    sim.modem = "running"
 
     print("\n%s" % ("ALL PASSED" if not failures else "FAILED: %s" % failures))
     sys.exit(1 if failures else 0)

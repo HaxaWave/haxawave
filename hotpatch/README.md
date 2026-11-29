@@ -138,11 +138,14 @@ thread's own (`qurt_mapping_create`). The table is not cleared by a modem
 restart, so every slot is written on every apply.
 
 **Finding the manifest.** Several firmwares can be installed at once, one
-directory each under `/usr/lib/hotpatch/<name>/`. Without `--dir`,
-`hotpatch-apply` looks at the firmware in memory: the manifest whose addresses
-hold either its snapshot of the original code (`orig32` of the handler and the
-cave) or its own modules is the right one. Two for one firmware is an error
-unless the state file names the one that launched the running thread.
+directory each under `/usr/lib/hotpatch/<name>/` (`stock`, `custom`). Without
+`--dir`, `hotpatch-apply` looks at the firmware in memory: the manifest whose
+addresses hold either its snapshot of the original code (`orig32` of the handler
+and the cave) or its own modules is the right one. Two for one firmware is an
+error unless the state file names the one that launched the running thread.
+`sdrd` names the firmware it works with (`qcom-sdr-sdrd-fw`, `sdr/README.md`) and
+switches the modem to it when another one runs; right after such a switch it
+calls `hotpatch-apply --no-restart` (the modem was restarted a moment before).
 
 **The state file** (`/run/sdr/hotpatch_thread`, `thread.state_file` in the
 manifest): `ctrl_pa`, `counter_pa`, `scratch_va`, `region_pa`, `ring_off`, the

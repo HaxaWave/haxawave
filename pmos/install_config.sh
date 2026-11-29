@@ -5,6 +5,8 @@
 #   - blacklist the unstable mainline audio modules (stable system, ~45 s boot)
 #   - qcom-sdr-switch-fw: switch the modem between the stock firmware and a custom image in /var/lib/qcom-sdr/modem
 #       (see ../firmware/install_firmware.sh); the phone stays on the stock firmware until you ask for the custom one
+#   - qcom-sdr-sdrd-fw and /etc/qcom-sdr/sdrd.conf: the firmware the sample service works with (stock by default;
+#       sdrd switches the modem to it when another one runs) - "sudo qcom-sdr-sdrd-fw custom" to change
 #   - qcom-sdr-modem-fw.service (installed, NOT enabled): use the custom image at every boot
 #       (enable with: sudo systemctl enable qcom-sdr-modem-fw.service)
 #   - sdr-tty-closing-wait.service: no 30 s UART drain wait when the console is closed (faster reboot)
@@ -40,6 +42,7 @@ sudo sh -c "
   cp -a /tmp/sdr_rootfs/etc/modprobe.d/. /etc/modprobe.d/
   mkdir -p /etc/qcom-sdr /var/lib/qcom-sdr/modem
   [ -f /etc/qcom-sdr/modem-fw.conf ] || cp /tmp/sdr_rootfs/etc/qcom-sdr/modem-fw.conf /etc/qcom-sdr/
+  [ -f /etc/qcom-sdr/sdrd.conf ] || cp /tmp/sdr_rootfs/etc/qcom-sdr/sdrd.conf /etc/qcom-sdr/
   cp -a /tmp/sdr_rootfs/usr/local/sbin/. /usr/local/sbin/
   cp -a /tmp/sdr_rootfs/etc/systemd/system/. /etc/systemd/system/
   if [ -d /tmp/sdr_rootfs/lib/modules ]; then cp -a /tmp/sdr_rootfs/lib/modules/. /lib/modules/ && depmod -a '$KREL'; fi

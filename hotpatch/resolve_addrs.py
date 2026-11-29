@@ -452,7 +452,8 @@ def main():
     ap.add_argument("--set", action="append", default=[], metavar="NAME=0xVA",
                     help="manual address for a symbol (or slotN for IAT slot N): no resolution is "
                          "attempted for it. Required for the cave: --set ftm_common_get_aclr=0x... "
-                         "(dead code, from the static analysis); also for addresses found in Ghidra")
+                         "(dead code, from the static analysis); also for addresses found in Ghidra, and for the "
+                         "program window when it is not the cave's tail (--set scratch=0xVA)")
     ap.add_argument("--allow-missing", action="store_true",
                     help="record 0 for a non-optional IAT slot that does not resolve, instead of failing (the "
                          "programs that need it are then not run by sdrd: the stream may not work)")
@@ -496,8 +497,8 @@ def main():
             # a trustworthy source (the dead-region analysis for the cave, Ghidra for the rest)
             va_t = manual[name]
             if role == "cave":
-                size = SCRATCH_OFF  # entry budget: the program window starts at cave+0x400
-                info = "manual (dead code: entry budget, scratch at +0x400)"
+                size = SCRATCH_OFF  # entry budget: the program window starts at cave+0x400 unless --set scratch
+                info = "manual (dead code: the entry's budget)"
             else:
                 size = nm_a[name][1] if name in nm_a else 0
                 info = "manual"
@@ -524,10 +525,11 @@ def main():
         print("  %-44s %#010x (ref %#010x) %s" % (shown, va_t, va, info))
         resolved[name] = dict(va=va_t, size=size, ref_va=va, info=str(info))
 
-    # the cave window (entry + scratch) must lie inside an executable region of the image
-    window = SCRATCH_OFF + SCRATCH_BYTES
-    if not any(x and b <= cave and cave + window <= b + len(d) for b, d, x in reg_t):
-        sys.exit("the cave window %#x..%#x is not inside an executable region of the image" % (cave, cave + window))
+    # the cave (the entry's budget) and the scratch (the program window) must lie inside executable regions
+    scratch = manual.get("scratch", cave + SCRATCH_OFF)
+    for lo, n, what in ((cave, SCRATCH_OFF, "the cave"), (scratch, SCRATCH_BYTES, "the scratch")):
+        if not any(x and b <= lo and lo + n <= b + len(d) for b, d, x in reg_t):
+            sys.exit("%s %#x..%#x is not inside an executable region of the image" % (what, lo, lo + n))
 
     # hard verification of the handler we overwrite: the dispatcher must call it.
     # (The cave is dead code - trusted on the dead-code analysis and on the deploy-time check that
@@ -590,7 +592,7 @@ def main():
         "thread": {
             "cave": "%#010x" % cave,
             "entry_budget": SCRATCH_OFF,          # programs start at cave+0x400
-            "scratch": "%#010x" % (cave + SCRATCH_OFF),
+            "scratch": "%#010x" % scratch,
             "scratch_bytes": SCRATCH_BYTES,
             "disc_magic64": "%#018x" % DISC_MAGIC64,  # the discovery header magic (entry.c / hotpatch-apply)
             "state_file": STATE_FILE,             # hotpatch-apply writes the running thread's addresses here

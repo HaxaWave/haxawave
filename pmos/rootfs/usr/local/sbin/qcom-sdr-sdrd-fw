@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-3.0-only
+# qcom-sdr-sdrd-fw stock|custom|status   (run as root to change)
+#
+# The firmware the sample service works with: stock (the image from the modem partition) or custom (the image in
+# FW_DIR, see qcom-sdr-switch-fw and /etc/qcom-sdr/modem-fw.conf). Written as FIRMWARE=... to /etc/qcom-sdr/sdrd.conf.
+# sdrd reads the file at every stream start, so a change takes effect with the next stream and needs no restart of
+# the service: when another firmware runs at that moment, sdrd switches the modem to this one (one modem restart,
+# nothing on flash changes); when this one already runs, nothing happens. The hotpatch of the firmware must be
+# installed (/usr/lib/hotpatch/<name>/, ../hotpatch) or the stream cannot start on it.
+set -eu
+
+CONF=/etc/qcom-sdr/sdrd.conf
+case "${1:-status}" in
+  stock|custom)
+    [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+    mkdir -p /etc/qcom-sdr
+    if [ -f "$CONF" ] && grep -q '^FIRMWARE=' "$CONF"; then
+      sed -i "s/^FIRMWARE=.*/FIRMWARE=$1/" "$CONF"
+    else
+      printf 'FIRMWARE=%s\n' "$1" >> "$CONF"
+    fi
+    echo "sdrd works with the $1 firmware (from the next stream start; running now: $(qcom-sdr-switch-fw running))"
+    ;;
+  status)
+    v=$(sed -n 's/^FIRMWARE=//p' "$CONF" 2>/dev/null | head -1)
+    echo "sdrd works with: ${v:-stock (nothing configured)}; running now: $(qcom-sdr-switch-fw running)"
+    ;;
+  *)
+    echo "usage: $0 stock|custom|status" >&2; exit 2
+    ;;
+esac

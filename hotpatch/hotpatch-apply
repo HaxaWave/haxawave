@@ -13,6 +13,8 @@ Usage (as root on the phone):
   hotpatch-apply --dry-run                                      say what would be done; write nothing
 
   --keep-service   do not stop sdr-sdrd for the modem restart (for the service's own ExecStartPre)
+  --no-restart     do not restart the modem before deploying (only for a caller that has just restarted it itself:
+                   the handler body must not have been executed in this boot - stale I-cache)
   --via-sandbox    start the thread from the rf_sandbox task instead of the FTM hook (see below)
 
 DIR is the directory with ftm_thread.json and the .bin files. Without it, the manifest is found by
@@ -428,6 +430,10 @@ def deploy(d, m, base, sandbox=False):
     # stale magic from an earlier boot cannot look like a live thread (a restart does not clear DDR).
     region_pa = int(th["region_pa"], 16)
     os.pwrite(fd, b"\x00" * 0x60, region_pa)                  # header + ctrl + counter area
+    # the copy program's block (sdrd's ring chunk) keeps the status of a stream that died with the modem: clear its
+    # magic, so sdrd does not take it for a program of a previous run of its own (it stops those before starting)
+    if "ring_off" in th:
+        os.pwrite(fd, b"\x00" * 4, region_pa + int(th["ring_off"], 16))
     os.pwrite(fd, struct.pack("<I", region_pa), int(th["map_pa_word"], 16))
     fill_iat(fd, m)
     os.close(fd)
@@ -575,6 +581,9 @@ def main():
     ap.add_argument("--via-sandbox", action="store_true",
                     help="start the thread from the rf_sandbox task (custom firmware with patches/0007 only): "
                          "no modem restart, no FTM hook")
+    ap.add_argument("--no-restart", action="store_true",
+                    help="do not restart the modem first (only right after the caller restarted it: the handler body "
+                         "must not have been executed in this boot)")
     a = ap.parse_args()
 
     try:
@@ -606,7 +615,8 @@ def main():
         return
     if a.dry_run:
         print("hotpatch-apply: not running - would %s, deploy %s and verify"
-              % ("launch through the rf_sandbox task" if a.via_sandbox else "restart the modem and send FTM 165",
+              % ("launch through the rf_sandbox task" if a.via_sandbox else
+                 "restart the modem and send FTM 165" if not a.no_restart else "send FTM 165 without a restart",
                  "the entry into the cave" if a.via_sandbox else "entry + stub"))
         return
 
@@ -620,6 +630,12 @@ def main():
         if not a.keep_service:
             subprocess.run(["systemctl", "stop", "sdr-sdrd"], capture_output=True)
         sandbox_ctrl(base)  # refuses (before anything is written) when there is no usable sandbox
+    elif a.no_restart:
+        # the caller (sdrd after a firmware switch) restarted the modem a moment ago: the patched regions cannot
+        # have been executed in this boot. Only the FTM subsystem needs a moment after 'running'.
+        if modem_state() != "running":
+            sys.exit("--no-restart: the modem is not running (state %s)" % modem_state())
+        time.sleep(3)
     else:
         modem_restart(a.keep_service)
     deploy(d, m, base, sandbox=a.via_sandbox)

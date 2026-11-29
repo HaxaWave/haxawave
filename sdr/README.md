@@ -26,7 +26,10 @@ a custom build alike - without modifying the firmware. The thread keeps the
 stream's ring buffer in a memory region the kernel reserved for it, and the
 programs call firmware functions through a table (`../hotpatch/IAT_DESIGN.md`)
 that `hotpatch-apply` fills for the firmware in memory: one `dsp_blobs.bin` for
-every firmware, and no firmware switching by `sdrd`.
+every firmware. Which firmware that is, is sdrd's setting: `FIRMWARE=stock|custom`
+in `/etc/qcom-sdr/sdrd.conf` (default stock; `sudo qcom-sdr-sdrd-fw custom` to
+change it). At every stream start sdrd looks at what the modem runs and switches
+it to that firmware only when another one runs.
 
 - Receive only, one channel, **7.2 - 11.25 and 14.4 - 14.8 MS/s** (default
   7.68). Formats: `CF32` and `CS16`. The modem delivers 20 bits per complex
@@ -176,11 +179,12 @@ boot about 3 s, later about 1.5 s) starts the modem test mode. No SSH is needed
 for streaming.
 
 After a reboot of the phone, `./start.sh` waits for the service and checks that
-the driver lists the device. The stream runs on whatever firmware the phone
-boots (stock by default, the custom one with `qcom-sdr-modem-fw.service`, see
-`../firmware`); the worker thread is started for it when the service starts.
-`./start.sh --switch` loads the custom firmware and starts `sdr-sdrd` over SSH
-(the modem is restarted once).
+the driver lists the device. sdrd works with the firmware named in its
+configuration (stock by default): when the phone booted another one (the custom
+firmware with `qcom-sdr-modem-fw.service`, see `../firmware`), the first stream
+switches the modem to it (one restart); the worker thread for it is started by the
+service. The hotpatch of both firmwares can be installed side by side
+(`/usr/lib/hotpatch/stock`, `/usr/lib/hotpatch/custom`).
 
 Control protocol (TCP 5701, text lines): `HELLO`, `BANDS`, `TUNE <Hz>`,
 `GAIN <0-5>`, `BW <MHz>`, `START`, `STOP`, `STATUS` (described at the top of
@@ -206,7 +210,11 @@ times per second.
 
 ## Service options
 
-`sdrd` (unit `sdr-sdrd.service`): `--queue-mb N` size of the sender queue
+`sdrd` (unit `sdr-sdrd.service`): `--firmware stock|custom` the firmware to work
+with, instead of `FIRMWARE` in `/etc/qcom-sdr/sdrd.conf` (`--config FILE` names
+another file); the file is read at every stream start, so
+`sudo qcom-sdr-sdrd-fw custom` takes effect with the next stream and needs no
+restart. `--queue-mb N` size of the sender queue
 (default 4 MB = 0.1 s at 14.8 MS/s; a client that falls behind loses records
 instead of getting everything late); `--thread-state FILE` where `hotpatch-apply`
 records the worker thread (default `/run/sdr/hotpatch_thread`);

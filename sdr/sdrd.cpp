@@ -64,6 +64,11 @@ static const char*  g_blobs_path  = "/usr/lib/sdr/dsp_blobs.bin";
 static const char*  g_server_path = "/usr/lib/sdr/sample_server";
 static const char*  g_thread_state = "/run/sdr/hotpatch_thread"; // written by hotpatch-apply: where the thread is
 static const char*  g_hotpatch_apply = "/usr/local/bin/hotpatch-apply"; // starts the thread when it is not running
+// The firmware this service works with: FIRMWARE=stock|custom in g_sdrd_conf (set it with qcom-sdr-sdrd-fw), default
+// stock; --firmware overrides the file. Read again at every START, so a change takes effect with the next stream.
+static const char*  g_sdrd_conf    = "/etc/qcom-sdr/sdrd.conf";
+static const char*  g_fw_switch    = "/usr/local/sbin/qcom-sdr-switch-fw"; // switches the modem between the two
+static const char*  g_fw_option    = 0;                                    // --firmware stock|custom
 static int          g_ctl_port = 5701, g_data_port = 5700;
 static const u32    DEFAULT_EARFCN = 1940; // band 3, 1879.0 MHz
 static const char*  g_luts_path    = "/usr/lib/sdr/wtr_luts.bin";
@@ -1863,12 +1868,87 @@ static bool thread_live()
     }
     return false;
 }
-// The worker thread is started out of band by hotpatch-apply (../hotpatch): it restarts the modem when the FTM hook has
-// to be set again, then writes g_thread_state. sdrd never switches the modem's firmware - the stock image streams as
-// well as a custom build; switching is qcom-sdr-switch-fw's business. After a restart of the modem every piece of state
-// learnt before is dropped (the diag device's change time tells the restarts apart).
+// The firmware this service works with, as named in its configuration (FIRMWARE=stock|custom, --firmware overrides):
+// "stock", "custom", or 0 when none is configured. "?" when the setting is not understood.
+static const char* fw_wanted()
+{
+    if (g_fw_option)
+        return g_fw_option;
+    FILE* f = fopen(g_sdrd_conf, "r");
+    if (!f)
+        return 0;
+    static char want[16];
+    char line[256];
+    want[0] = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (line[0] == '#' || strncmp(line, "FIRMWARE=", 9)) // a shell-style file: KEY=value, '#' comments
+            continue;
+        char* v = line + strlen("FIRMWARE=");
+        char* e = strpbrk(v, " \t\r\n#\"'");
+        if (e)
+            *e = 0;
+        snprintf(want, sizeof want, "%.*s", (int)sizeof want - 1, v);
+    }
+    fclose(f);
+    if (!want[0])
+        return 0;
+    if (strcmp(want, "stock") && strcmp(want, "custom")) {
+        logf_("FIRMWARE in %s is \"%s\": stock or custom", g_sdrd_conf, want);
+        return "?";
+    }
+    return want;
+}
+
+// Which firmware the modem was started from, as qcom-sdr-switch-fw reports it ("stock" or "custom": the image files
+// the modem's loader holds). False when the script is not there or does not say.
+static bool fw_running(char* out, size_t n)
+{
+    if (access(g_fw_switch, X_OK))
+        return false;
+    char cmd[512];
+    snprintf(cmd, sizeof cmd, "%s running 2>/dev/null", g_fw_switch);
+    FILE* p = popen(cmd, "r");
+    if (!p)
+        return false;
+    bool ok = fgets(out, (int)n, p) != 0;
+    pclose(p);
+    if (!ok)
+        return false;
+    char* e = strpbrk(out, " \t\r\n");
+    if (e)
+        *e = 0;
+    return !strcmp(out, "stock") || !strcmp(out, "custom");
+}
+
+// Brings the modem to the configured firmware and the worker thread up. The thread is started out of band by
+// hotpatch-apply (../hotpatch): it restarts the modem when the FTM hook has to be set again, then writes
+// g_thread_state. After a restart of the modem every piece of state learnt before is dropped (the diag device's change
+// time tells the restarts apart).
 static bool ensure_thread()
 {
+    // the firmware first, at every START (the setting may have changed since): switched only when another one runs -
+    // the modem is restarted with the wanted image; nothing on flash changes, and the hotpatch of that firmware must
+    // be installed for the thread
+    bool switched = false;
+    const char* want = fw_wanted();
+    char running[16];
+    if (want && !strcmp(want, "?"))
+        return false;
+    if (want && fw_running(running, sizeof running) && strcmp(running, want)) {
+        logf_("the modem runs the %s firmware, this service works with %s: switching (the modem is restarted)", running,
+              want);
+        if (!strcmp(want, "custom") && system("systemctl mask --runtime --now ModemManager"))
+            logf_("could not stop ModemManager"); // its start-up commands crash the custom firmware in test mode
+        char cmd[512];
+        snprintf(cmd, sizeof cmd, "%s %s", g_fw_switch, want);
+        int rc = system(cmd);
+        reset_modem_state();
+        if (rc) {
+            logf_("switching the modem to the %s firmware failed (see the log of %s)", want, g_fw_switch);
+            return false;
+        }
+        switched = true;
+    }
     long long gen = modem_generation();
     // nothing happened to the modem since the last start
     if (gen && gen == g_gen_ok && thread_init())
@@ -1882,7 +1962,7 @@ static bool ensure_thread()
         // not running: first start of this boot, or the modem was restarted out of band. hotpatch-apply starts it
         // (--keep-service: it must not stop this service). The modem may be restarted by it: drop the old state.
         char cmd[512];
-        snprintf(cmd, sizeof cmd, "%s --keep-service", g_hotpatch_apply);
+        snprintf(cmd, sizeof cmd, "%s --keep-service%s", g_hotpatch_apply, switched ? " --no-restart" : "");
         logf_("the worker thread is not running: starting it (%s)", cmd);
         int rc = system(cmd);
         reset_modem_state();
@@ -2236,6 +2316,15 @@ int main(int argc, char** argv)
             g_thread_state = argv[++i]; // the former name of --thread-state
         else if (!strcmp(argv[i], "--hotpatch-apply") && i + 1 < argc)
             g_hotpatch_apply = argv[++i];
+        else if (!strcmp(argv[i], "--firmware") && i + 1 < argc) {
+            // stock | custom: the firmware to work with, instead of FIRMWARE in the configuration file
+            g_fw_option = argv[++i];
+            if (strcmp(g_fw_option, "stock") && strcmp(g_fw_option, "custom")) {
+                fprintf(stderr, "--firmware: stock or custom, not %s\n", g_fw_option);
+                return 2;
+            }
+        } else if (!strcmp(argv[i], "--config") && i + 1 < argc)
+            g_sdrd_conf = argv[++i];
         else if (!strcmp(argv[i], "--oem")) {
             // accepted and ignored: the former switch for the stock firmware, which is no special case
         }
@@ -2244,12 +2333,13 @@ int main(int argc, char** argv)
         else {
             fprintf(stderr,
                     "usage: sdrd [--blobs FILE] [--moving-ms N] [--luts FILE] [--tune FILE] [--sample-server FILE] "
-                    "[--control-port N] [--sample-port N] [--queue-mb N] [--thread-state FILE] [--hotpatch-apply PATH]\n");
+                    "[--control-port N] [--sample-port N] [--queue-mb N] [--thread-state FILE] [--hotpatch-apply PATH] "
+                    "[--config FILE] [--firmware stock|custom]\n");
             return 2;
         }
     }
-    logf_("DSP programs on the hotpatch worker thread (%s); block %u B, %u records", g_thread_state, BLOCK_BYTES,
-          RING_RECS);
+    logf_("DSP programs on the hotpatch worker thread (%s); block %u B, %u records; firmware: %s", g_thread_state,
+          BLOCK_BYTES, RING_RECS, g_fw_option ? g_fw_option : g_sdrd_conf);
     signal(SIGPIPE, SIG_IGN);
     // no SA_RESTART: accept() returns
     {

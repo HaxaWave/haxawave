@@ -23,9 +23,12 @@ changes needed to work with the modem:
     which manufacturers tune the radio) that sample streaming uses; the module
     is built with the kernel and installed into
     `/lib/modules/6.12.1-msm8916/updates/`
-- **audio module blacklist, firmware switch script, console fix**
+- **audio module blacklist, firmware switch scripts, console fix**
   - Where: `rootfs/`, installed by `install_config.sh`
   - Purpose: stable boot; switching the modem to a custom firmware image
+    (`qcom-sdr-switch-fw`), and telling the sample service which firmware to work
+    with (`qcom-sdr-sdrd-fw stock|custom`, kept in `/etc/qcom-sdr/sdrd.conf`; sdrd
+    switches the modem to it when another one runs)
   - The audio blacklist is needed only when the modem firmware is switched while
     the phone runs (the modem is restarted through remoteproc, and the audio
     drivers do not survive that). If the phone boots straight into the custom

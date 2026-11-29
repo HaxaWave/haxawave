@@ -293,9 +293,11 @@ bash sdr/install.sh WORK
 
 After a reboot the phone runs the stock modem firmware, and that is enough:
 `hotpatch-apply` (run by the service before `sdrd` starts) puts the worker
-thread on it, restarting the modem once (about 20 s). `sdrd` no longer switches
-firmware; `bash sdr/start.sh --switch` loads the custom firmware in advance and
-checks the chain.
+thread on it, restarting the modem once (about 20 s). `sdrd` works with the
+firmware named in its configuration (stock by default; `sudo qcom-sdr-sdrd-fw
+custom` to change) and switches the modem to it when another one runs;
+`bash sdr/start.sh --switch` loads the custom firmware in advance and checks the
+chain.
 
 ## Limitations
 
