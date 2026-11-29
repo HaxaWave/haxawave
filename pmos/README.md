@@ -3,9 +3,12 @@
 Installs the official Nura image (formerly postmarketOS) with a small set of
 changes needed to work with the modem:
 
-- **modem (`mpss`) region 80 -> 88 MiB (`0x8e800000`, size `0x5800000`)**
-  - Where: `kernel/patches/0001-*.patch` (DTS)
-  - Purpose: room for custom modem firmware images
+- **modem (`mpss`) region 80 -> 88 -> 96 MiB (`0x8e800000`, size `0x6000000`)**
+  - Where: `kernel/patches/0001-*.patch` and `0004-*.patch` (DTS)
+  - Purpose: room for custom modem firmware images (88 MiB), and the 8 MiB above them
+    (`0x94000000`..`0x94800000`) for the SDR's DSP worker thread (haxawave `hotpatch/`): its
+    control block and DMA ring live there, mapped by the DSP itself, so the kernel must not use them.
+    Neither the stock image (ends at `0x93800000`) nor a custom one reaches that window.
 - **`CONFIG_STRICT_DEVMEM=n`**
   - Where: `kernel/kbuild_inner.sh`
   - Purpose: `mmap` of `/dev/mem` on any physical address, including modem RAM

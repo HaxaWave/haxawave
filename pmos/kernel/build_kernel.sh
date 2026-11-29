@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # build_kernel.sh - build the Nura (postmarketOS) kernel (msm8916-mainline v6.12.1-msm8916) with the SDR patches:
 #   0001  DTS l8150: modem (mpss) region enlarged to 88 MiB (0x8e800000, size 0x5800000)
+#   0004  DTS l8150: ... and to 96 MiB (size 0x6000000): the SDR's DSP worker thread lives in the 8 MiB above the images
 #   0002  arm64: /dev/mem read()/write() on any physical range            (skip with PERMISSIVE_RW=0)
 #   0003  net/wwan: expose the modem DIAG channel as /dev/wwan0qcdm0 (needed for FTM); builds the patched module
 #   config: CONFIG_STRICT_DEVMEM=n  (mmap of /dev/mem on any physical address, incl. modem RAM)
