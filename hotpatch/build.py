@@ -3,11 +3,16 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """build.py - build the hotpatch modules from a manifest produced by resolve_addrs.py.
 
-Three modules, each linked at the address it is written to:
+Three modules linked at the address they are written to (position dependent by design):
   ftm_thread_entry.bin - the worker thread, linked at the cave (dead code of the image). It contains no
                          build-dependent address at all: everything comes from the manifest through -D.
-  ftm_thread_stub.bin  - the FTM command handler body that starts the thread, linked at the handler's address.
+  ftm_thread_stub.bin  - the FTM command handler body that starts the thread (the FTM launcher), linked
+                         at the handler's address.
   test_program.bin     - { r0 = ##0x5A5A; jumpr r31 }: hotpatch-apply's CALL_FN round trip.
+One position-independent module:
+  ftm_trampoline.bin   - the other launcher (trampoline.c): run by the rf_sandbox task from its scratch area
+                         on firmware that has it (hotpatch-apply --via-sandbox). Linked at two addresses
+                         and compared: it must not contain an address.
 
 Usage:
   build.py --tools HEXAGON_DIR --manifest ftm_thread.json [--out DIR]
@@ -20,6 +25,7 @@ import argparse, json, subprocess, sys
 from pathlib import Path
 
 CFLAGS = ["-mv5", "-std=gnu99", "-O2", "-G0", "-fno-pic", "-ffreestanding"]
+TRAMPOLINE_BASE = 0x10000  # arbitrary: the trampoline is position independent, 16-byte aligned like any function
 
 
 def run(cmd):
@@ -142,6 +148,23 @@ def main():
     if stub_size > handler["size"]:
         sys.exit("the stub does not fit into the handler slot")
 
+    # --- the sandbox launcher (trampoline): position independent, checked by linking it twice ---
+    run([hb / "hexagon-gcc", *CFLAGS, "-c", here / "trampoline.c", "-o", out / "ftm_trampoline.o"])
+    built = []
+    for base in (TRAMPOLINE_BASE, TRAMPOLINE_BASE + 0x10000000):
+        ld = out / "trampoline.ld"
+        ld.write_text("SECTIONS { .text 0x%08x : { *(.text.entry) *(.text) *(.text.*) *(.rodata*) *(.sdata*) } "
+                      "abort = ADDR(.text); /DISCARD/ : { *(.comment) *(.pdr) *(.gnu*) *(.debug*) } }\n" % base)
+        elf = out / "ftm_trampoline.elf"
+        link(a.tools, out / "ftm_trampoline.o", ld, defsyms_common, elf, libgcc)
+        built.append((symbol_va(hb, elf, "hotpatch_trampoline") - base, to_binary(hb, elf, out / "ftm_trampoline.bin")))
+    if built[0] != built[1]:
+        sys.exit("trampoline.c is not position independent (an absolute address in it?)")
+    trampoline_entry, trampoline_code = built[0]
+    if len(trampoline_code) > scratch_bytes:
+        sys.exit("the trampoline (%d B) does not fit the %d-byte scratch area" % (len(trampoline_code), scratch_bytes))
+    print("ftm_trampoline.bin: %d B, position independent (entry +0x%x)" % (len(trampoline_code), trampoline_entry))
+
     # { r0 = ##0x5A5A; jumpr r31 } - hotpatch-apply's CALL_FN round trip
     (out / "test_program.s").write_text(
         ".globl _start\n_start:\n  { r0 = ##0x5A5A }\n  { jumpr r31 }\n")
@@ -156,6 +179,8 @@ def main():
         "entry": {"file": "ftm_thread_entry.bin", "va": cave_va, "entry_point": entry_point,
                   "size": entry_size},
         "stub": {"file": "ftm_thread_stub.bin", "va": handler["va"], "size": stub_size},
+        # position independent: entry is an offset in the code, which hotpatch-apply puts at the sandbox's scratch
+        "trampoline": {"file": "ftm_trampoline.bin", "entry": trampoline_entry, "size": len(trampoline_code)},
     }
     (out / "ftm_thread.json").write_text(json.dumps(manifest_out, indent=2))
     print("wrote %s (fingerprint %s)" % (out / "ftm_thread.json", m["fingerprint"]))

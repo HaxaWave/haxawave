@@ -5,7 +5,7 @@
 
 Runs the real script's functions against a simulated modem memory and a simulated worker thread:
 manifest selection by the bytes in memory, the alive check (idle, inside a program, dead, stale state
-file) and the FTM launch flow end to end (deploy, trigger, verify, state file).
+file), the FTM launch flow end to end (deploy, trigger, verify, state file) and the --via-sandbox flow.
 MANIFEST_DIR is a build directory of hotpatch/build.py (ftm_thread.json + the .bin files), e.g. the
 stock one: the test only needs the files to be consistent.
 
@@ -34,12 +34,13 @@ def check(cond, what):
 
 
 class Sim:
-    """Modem memory (a dict of byte strings, word granular) and the worker thread."""
+    """Modem memory (a dict of byte strings, word granular), the worker thread and the rf_sandbox task."""
     def __init__(self, m, d):
         self.mem, self.m, self.d = {}, m, d
         self.thread = "dead"      # dead | idle | program
         self.counter = 0
         self.seq = self.ack = 0
+        self.sandbox_seq = self.sandbox_ack = 0
         self.restart_calls = 0
         self.trigger_calls = 0
         self.modem = "running"
@@ -90,10 +91,17 @@ class Sim:
     def kill_thread(self):
         self.thread = "dead"
 
-    # called after every write: the thread reacts to a new seq
+    # called after every write: the thread and the sandbox task react to a new seq
     def tick(self):
         if self.thread != "dead":
             self.tick_thread()
+        if getattr(self, "sandbox_ctrl", 0) and self.sandbox_seq != self.sandbox_ack:
+            self.sandbox_ack = self.sandbox_seq
+            c = self.sandbox_ctrl
+            self.put(c + 0x1C, 0)  # qurt_thread_create rc
+            self.put(c + 0x18, hp.STATUS_DONE)
+            self.put(c + 8, self.sandbox_ack)
+            self.start_thread()
 
     def tick_thread(self):
         self.counter += 1
@@ -109,6 +117,22 @@ class Sim:
             self.put(ctrl + 0x18, hp.STATUS_DONE)                     # status, then the ack (word 2)
             self.put(ctrl + 8, seq)
 
+    # the rf_sandbox task's table and ctrl block (for --via-sandbox)
+    def start_sandbox(self):
+        self.sandbox_ctrl = hp.phys(0xC3000000, BASE_PA)
+        scratch_va = 0xC3001000
+        for a in range(hp.phys(0xC3000000, BASE_PA), hp.phys(0xC3000000, BASE_PA) + 0x60, 4):
+            self.mem[a] = b"\0" * 4
+        for a in range(hp.phys(scratch_va, BASE_PA), hp.phys(scratch_va, BASE_PA) + 0x800, 4):
+            self.mem[a] = b"\0" * 4
+        self.put(hp.SBFR_TABLE, hp.SBFR_MAGIC, 1, 0xC3000000, scratch_va, 0xC3002000)
+        self.put(self.sandbox_ctrl, hp.CTRL_MAGIC, 0, 0)
+        self.sandbox_ctrl = hp.phys(0xC3000000, BASE_PA)
+
+    def sandbox_cmd_seen(self, pa, v):
+        if pa == getattr(self, "sandbox_ctrl", 0) + 4:
+            self.sandbox_seq = v
+
 
 def install(sim, state_file):
     """Replace everything that touches the phone with the simulation."""
@@ -120,7 +144,12 @@ def install(sim, state_file):
             sim.mem[pa] = struct.pack("<I", sim.counter)
         return sim.pread(0, n, pa) if all(pa + k in sim.mem for k in range(0, n, 4)) else None
     hp.read_mem = read_mem
-    hp.os.pread, hp.os.pwrite, hp.os.open, hp.os.close = sim.pread, sim.pwrite, (lambda *a: 3), (lambda fd: None)
+    real_pwrite = sim.pwrite
+    def pwrite(fd, data, pa):
+        if len(data) == 4:
+            sim.sandbox_cmd_seen(pa, struct.unpack("<I", data)[0])
+        return real_pwrite(fd, data, pa)
+    hp.os.pread, hp.os.pwrite, hp.os.open, hp.os.close = sim.pread, pwrite, (lambda *a: 3), (lambda fd: None)
     hp.modem_base_pa = lambda: BASE_PA
     hp.modem_state = lambda: sim.modem
     hp.modem_generation = lambda: sim.gen
@@ -156,7 +185,7 @@ def main():
     d2 = os.path.join(tempfile.gettempdir(), "hotpatch_test", "b")
     for d in (d1, d2):
         os.makedirs(d, exist_ok=True)
-        for f in ("ftm_thread.json", "ftm_thread_entry.bin", "ftm_thread_stub.bin", "test_program.bin"):
+        for f in ("ftm_thread.json", "ftm_thread_entry.bin", "ftm_thread_stub.bin", "ftm_trampoline.bin", "test_program.bin"):
             open(os.path.join(d, f), "wb").write(open(os.path.join(BUILD, f), "rb").read())
     sim = Sim(m, d1)
     install(sim, th["state_file"])
@@ -243,7 +272,25 @@ def main():
     open(os.path.join(d2, "ftm_thread.json"), "wb").write(open(os.path.join(BUILD, "ftm_thread.json"), "rb").read())
     sim.dirs = [d1]
 
-    print("[5] --dir with a manifest of another firmware")
+    print("[5] --via-sandbox: no restart, the sandbox task runs the trampoline")
+    sim.load_firmware()             # a fresh boot: original firmware
+    sim.thread = "dead"
+    sim.sandbox_seq = sim.sandbox_ack = 0
+    rc = run(sim, "--dir", d1, "--via-sandbox", "--keep-service")
+    check(rc == 1 and sim.restart_calls == 1, "without an rf_sandbox task: refused, nothing restarted")
+    sim.start_sandbox()
+    rc = run(sim, "--dir", d1, "--via-sandbox", "--keep-service")
+    check(rc == 0 and sim.restart_calls == 1 and sim.trigger_calls == 1, "launched: no modem restart, no FTM trigger")
+    check(sim.pread(0, 32, hp.phys(b["stub"]["va"], BASE_PA)) == bytes.fromhex(r["ftm_common_get_thermistor_read"]["orig32"]),
+          "the FTM handler is untouched")
+    tr = open(os.path.join(d1, "ftm_trampoline.bin"), "rb").read()
+    check(sim.pread(0, len(tr), hp.phys(0xC3001000, BASE_PA)) == tr, "trampoline written into the sandbox scratch")
+    st = hp.read_state(m)
+    check(st["launcher"] == "sandbox", "state file: launcher sandbox")
+    d, mm, state = hp.select_manifest(None, BASE_PA)
+    check(state == "sandbox", "select_manifest: entry in the cave, handler original -> sandbox")
+
+    print("[6] --dir with a manifest of another firmware")
     m2 = json.load(open(os.path.join(d2, "ftm_thread.json")))
     m2["resolved"]["ftm_common_get_thermistor_read"]["orig32"] = "00" * 32
     json.dump(m2, open(os.path.join(d2, "ftm_thread.json"), "w"))
