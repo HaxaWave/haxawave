@@ -514,11 +514,22 @@ static const Band  BANDS[] = { { 1, 2110.0, 0, 599 },     { 2, 1930.0, 600, 1199
                                { 8, 925.0, 3450, 3799 },  { 17, 734.0, 5730, 5849 }, { 20, 791.0, 6150, 6449 },
                                { 26, 859.0, 8690, 9039 }, { 27, 852.0, 9040, 9209 }, { 28, 758.0, 9210, 9659 } };
 static const int   NBANDS  = (int)(sizeof BANDS / sizeof BANDS[0]);
+// The firmware builds its per-band tables only for the bands in its factory mask (3, 7 and 20). Where the mask can be
+// widened (the nv_bands program exists) every band of BANDS is usable. Where it cannot (stock OEM: rflte_nv_set_card_defaults
+// is not resolved), a channel of any other band makes the test mode fail: ns501 gets no answer and the modem's worker thread
+// dies (bands 8 and 27 did so on the phone). Such bands are not offered, and a frequency in them is tuned some other way or
+// refused.
+static bool band_ok(int num)
+{
+    if (have_blob("nv_bands"))
+        return true;
+    return num == 3 || num == 7 || num == 20;
+}
 static const Band* band_of_earfcn(u32 e)
 {
     for (int i = 0; i < NBANDS; i++)
         if ((int)e >= BANDS[i].e_lo && (int)e <= BANDS[i].e_hi)
-            return &BANDS[i];
+            return band_ok(BANDS[i].num) ? &BANDS[i] : 0;
     return 0;
 }
 static double earfcn_to_hz(const Band* b, u32 e)
@@ -546,8 +557,10 @@ static bool         pick_channel(double hz, u32* earfcn)
     double      bd   = 1e30;
     for (int i = 0; i < NBANDS; i++) {
         const Band* b  = &BANDS[i];
-        double      lo = b->dl_low_mhz * 1e6, hi = earfcn_to_hz(b, (u32)b->e_hi);
-        double      d = hz < lo ? lo - hz : (hz > hi ? hz - hi : 0.0);
+        if (!band_ok(b->num))
+            continue;
+        double lo = b->dl_low_mhz * 1e6, hi = earfcn_to_hz(b, (u32)b->e_hi);
+        double d = hz < lo ? lo - hz : (hz > hi ? hz - hi : 0.0);
         if (d < bd) {
             bd   = d;
             best = b;
@@ -717,7 +730,7 @@ static bool force_method(const char* m, double hz, u32* earfcn, double* lo, cons
         for (int i = 0; i < NBANDS; i++)
             if (BANDS[i].num == n)
                 b = &BANDS[i];
-        if (!b)
+        if (!b || !band_ok(b->num))
             return false;
         double blo = b->dl_low_mhz * 1e6, bhi = earfcn_to_hz(b, (u32)b->e_hi);
         if (hz < blo - REACH || hz > bhi + REACH)
@@ -760,10 +773,16 @@ static const Route ROUTES[] = { { 735.0, 755.0, 0, 0 },   { 755.0, 785.0, 28, 0 
 static const int   NROUTES  = (int)(sizeof ROUTES / sizeof ROUTES[0]);
 static bool        choose_route(double hz, u32* earfcn, double* lo, const FreeRange** R)
 {
+    // Free tuning (the receiver's own tuning script) needs ccs_replay. When it is absent (stock OEM:
+    // rflm_ccs_send_common_rf_event is not resolved), skip the free-tuning routes and fall through to
+    // the LTE-band channel so an in-band frequency still tunes with the built-in wtr4905 path.
+    bool free_ok = have_blob("ccs_replay");
     double mhz = hz / 1e6;
     for (int i = 0; i < NROUTES; i++) {
         if (mhz < ROUTES[i].lo_mhz || mhz >= ROUTES[i].hi_mhz)
             continue;
+        if (!ROUTES[i].band && !free_ok)
+            continue; // a free-tuning route but no ccs_replay: try the next route / fall to pick_channel
         if (ROUTES[i].band) {
             char m[8];
             snprintf(m, sizeof m, "B%d", ROUTES[i].band);
@@ -779,7 +798,8 @@ static bool        choose_route(double hz, u32* earfcn, double* lo, const FreeRa
         *R = 0;
         return true;
     }
-    if (g_nfam && (*R = pick_free(hz, lo))) {
+    // free tuning needs the ccs_replay program: without it the frequency cannot be tuned, say so now instead of at START
+    if (g_nfam && free_ok && (*R = pick_free(hz, lo))) {
         *earfcn = 0;
         return true;
     }
@@ -1255,6 +1275,13 @@ static bool ns501(u32 earfcn)
 // clears) the tables of the bands in the mask.
 static bool enable_bands()
 {
+    // Band widening calls the firmware's table builder through nv_bands, which needs
+    // rflte_nv_set_card_defaults (IAT slot 2). On stock OEM that slot is not resolved yet, so the
+    // program is absent: keep the factory bands (3, 7, 20) and do not treat it as a failure.
+    if (!have_blob("nv_bands")) {
+        logf_("nv_bands not available: keeping the firmware's factory bands");
+        return true;
+    }
     u64 mask = 0;
     for (int i = 0; i < NBANDS; i++)
         mask |= 1ull << (BANDS[i].num - 1);
@@ -1390,10 +1417,26 @@ static bool ftm_up(u32 earfcn)
 // Free tuning: replay the receiver's tuning script with the PLL words of the wanted frequency.
 static bool ftm_up_free(const FreeRange* R, double lo_hz)
 {
+    // Free (off-grid) tuning uses ccs_replay, which needs rflm_ccs_send_common_rf_event (IAT slot 4).
+    // On stock OEM that slot is not resolved yet, so the program is absent: only band/EARFCN tuning
+    // works. The built-in wtr4905 tuning path (ftm_up) keeps the stream running.
+    if (!have_blob("ccs_replay")) {
+        logf_("free tuning needs ccs_replay, which is not available on this firmware: use a band channel");
+        return false;
+    }
     if (!ns_up())
         return false;
     if (g_cur_free_hz == lo_hz && g_cur_range == R)
         return true;
+    // The receive path (the input port and the front end) follows the last band channel that the test mode entered; a tuning
+    // script retunes only the oscillator. On stock OEM the script of another band than the current one therefore heard
+    // nothing (measured: the same noise level as an empty band, 936 MHz after a band 3 channel; after a band 20 channel the
+    // 935.6 MHz GSM carrier shows). So enter a channel of the script's band first. Custom builds keep their behaviour.
+    if (!have_blob("nv_bands") && g_cur_band != R->band) {
+        u32 e = R->band == 20 ? 6300 : (R->band == 3 ? DEFAULT_EARFCN : 0);
+        if (e && !ftm_up(e))
+            return false;
+    }
     if (!g_block)
         return false;
     static unsigned char img[EVT_BYTES];
@@ -1422,7 +1465,10 @@ static bool ftm_up_free(const FreeRange* R, double lo_hz)
     g_cur_bw      = 0;
     snprintf(g_cur_port, sizeof g_cur_port, "%s", R->port);
     apply_frontend(R->band);
-    set_path_pins(false);
+    // The low-band receive path of this board needs the path pins high for 925 - 960 MHz (see set_path_pins). A channel of
+    // band 8 sets them, a tuning script does not: where the script tunes into that range (stock OEM, whose band 8 channel is
+    // not usable) the pins are driven here, everywhere else they are handed back.
+    set_path_pins(lo_hz >= 925e6 && lo_hz < 960e6);
     logf_("tuned to %.3f MHz with the %s script, %d/%d block registers (script %.0f ms, gain/filter %.0f ms)",
           lo_hz / 1e6,
           R->fam,
@@ -1464,6 +1510,8 @@ enum {
     CB_LATE            = 14,
     CB_SLIPS           = 16,
     CB_RATE_MUL        = 21,
+    CB_LAST_INC        = 22, // samples the writer wrote between the last two head snapshots (sdr/dsp/mcdma.c)
+    CB_LAST_EXPECTED   = 23, // samples the programmed rate predicts for that time
     CB_WORDS           = 128
 };
 static const u32 CB_MAGIC_CHS2 = 0x32534843u; // "CHS2"
@@ -1578,13 +1626,18 @@ static void load_block()
     } else
         logf_("saved block is stale (modem restarted)");
 }
+static int g_moving_ms = 1000; // how long a writer head may stay still before a start fails (sdrd --moving-ms)
+static const int START_ATTEMPTS = 3; // a START is tried this many times (see handle())
 static bool moving(u32 reg, const char* what)
 {
     u32 first = reg_read(reg);
-    for (int i = 0; i < 6; i++) {
+    for (int ms = 20; ms <= g_moving_ms + 19; ms += 20) {
         msleep(20);
-        if (reg_read(reg) != first)
+        if (reg_read(reg) != first) {
+            if (ms > 120)
+                logf_("%s writer head started moving after %d ms", what, ms);
             return true;
+        }
     }
     logf_("%s writer head is not moving", what);
     return false;
@@ -1905,6 +1958,28 @@ static bool spawn_server()
     g_server = p;
     return true;
 }
+// The rate the receiver really delivers, from the copy program's own counters: the writer's head advanced
+// CB_LAST_INC samples in a time for which the programmed rate predicts CB_LAST_EXPECTED. The ratio times the programmed
+// rate is the measured rate, whatever the chain registers actually did: a chain that ignored its programming shows
+// in the log.
+static void log_measured_rate()
+{
+    double ratio = 0;
+    int    n     = 0;
+    u32    last  = 0;
+    for (int i = 0; i < 400 && n < 20; i++) { // up to 2 s, 20 head snapshots
+        u32 inc = log_word(CB_LAST_INC), expect = log_word(CB_LAST_EXPECTED);
+        msleep(5);
+        if (inc != last && inc > 1000 && expect > 1000) {
+            ratio += (double)inc / expect;
+            n++;
+            last = inc;
+        }
+    }
+    if (n < 5)
+        return; // the head barely moves: nothing to measure
+    logf_("measured sample rate %.3f MS/s (programmed %.3f)", g_cur_fs * ratio / n / 1e6, g_cur_fs / 1e6);
+}
 static bool start_stream()
 {
     double           t0      = now_s();
@@ -1973,6 +2048,7 @@ static bool start_stream()
         }
         g_running = true;
         save_block();
+        log_measured_rate();
     }
 serve:
     logf_("copy program running after %.2f s", now_s() - t0);
@@ -2033,13 +2109,14 @@ static void handle(int fd, char* line)
         char b[512];
         int  n = snprintf(b, sizeof b, "OK");
         for (int i = 0; i < NBANDS; i++)
-            n += snprintf(b + n,
-                          sizeof b - n,
-                          " %d:%.1f-%.1f",
-                          BANDS[i].num,
-                          BANDS[i].dl_low_mhz,
-                          earfcn_to_hz(&BANDS[i], (u32)BANDS[i].e_hi) / 1e6);
-        for (int i = 0; g_nfam && i < NFREE; i++)
+            if (band_ok(BANDS[i].num))
+                n += snprintf(b + n,
+                              sizeof b - n,
+                              " %d:%.1f-%.1f",
+                              BANDS[i].num,
+                              BANDS[i].dl_low_mhz,
+                              earfcn_to_hz(&BANDS[i], (u32)BANDS[i].e_hi) / 1e6);
+        for (int i = 0; g_nfam && have_blob("ccs_replay") && i < NFREE; i++)
             n += snprintf(b + n, sizeof b - n, " 0:%.1f-%.1f", FREE[i].lo_mhz, FREE[i].hi_mhz);
         reply(fd, "%s", b);
     } else if (!strcmp(line, "TUNE")) {
@@ -2095,9 +2172,24 @@ static void handle(int fd, char* line)
                 reply(fd, "OK bw=%s", BW_NAME[g_want_bw]);
         }
     } else if (!strcmp(line, "START")) {
-        if (!ensure_firmware())
+        bool started = false;
+        bool fw_ok   = ensure_firmware();
+        // After a retune the receiver's writers sometimes do not start (or start seconds late): a new test-mode
+        // acquisition starts them. Do that here, so that the client does not have to repeat the START.
+        for (int attempt = 0; fw_ok && attempt < START_ATTEMPTS && !started; attempt++) {
+            if (attempt) {
+                logf_("start failed: trying again (%d of %d) with a new tuning step", attempt + 1, START_ATTEMPTS);
+                stop_stream();
+                g_ftm_earfcn  = 0;
+                g_cur_free_hz = 0;
+                g_cur_range   = 0;
+                g_ns_acquired = true; // leave the test mode's current state: stop it and start it again
+            }
+            started = start_stream();
+        }
+        if (!fw_ok)
             reply(fd, "ERR custom firmware is not running and could not be loaded (see the service log)");
-        else if (start_stream()) {
+        else if (started) {
             const Band* b = band_of_earfcn(g_ftm_earfcn);
             reply(fd,
                   "OK started fc=%.0f port=%d band=%d rate=%.0f",
@@ -2164,6 +2256,8 @@ int main(int argc, char** argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--blobs") && i + 1 < argc)
             g_blobs_path = argv[++i];
+        else if (!strcmp(argv[i], "--moving-ms") && i + 1 < argc)
+            g_moving_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--luts") && i + 1 < argc)
             g_luts_path = argv[++i];
         else if (!strcmp(argv[i], "--tune") && i + 1 < argc)
@@ -2182,8 +2276,8 @@ int main(int argc, char** argv)
             g_fw_dir = argv[++i];
         else {
             fprintf(stderr,
-                    "usage: sdrd [--blobs FILE] [--luts FILE] [--sample-server FILE] [--control-port N] [--sample-port "
-                    "N] [--idle-stock SECONDS] [--queue-mb N] [--fw-dir DIR]\n");
+                    "usage: sdrd [--blobs FILE] [--moving-ms N] [--luts FILE] [--sample-server FILE] [--control-port N] "
+                    "[--sample-port N] [--idle-stock SECONDS] [--queue-mb N] [--fw-dir DIR]\n");
             return 2;
         }
     }
