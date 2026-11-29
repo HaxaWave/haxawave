@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: 2026 Piotr Krysik
 # SPDX-License-Identifier: GPL-3.0-only
 # install_config.sh - apply the post-install configuration to a running pmOS phone over SSH. Idempotent.
-#   - blacklist the unstable mainline audio modules (stable system, ~45 s boot)
+#   - the blacklist of the unstable mainline audio modules is installed DISABLED (blacklist-audio-unstable.conf.disabled):
+#       sound works; enable it (remove the suffix, reboot) only if the kernel oopses on modem restarts
 #   - qcom-sdr-switch-fw: switch the modem between the stock firmware and a custom image in /var/lib/qcom-sdr/modem
 #       (see ../firmware/install_firmware.sh); the phone stays on the stock firmware until you ask for the custom one
+#   - qcom-sdr-sdrd-fw and /etc/qcom-sdr/sdrd.conf: the firmware the sample service works with (stock by default;
+#       sdrd switches the modem to it when another one runs) - "sudo qcom-sdr-sdrd-fw custom" to change
 #   - qcom-sdr-modem-fw.service (installed, NOT enabled): use the custom image at every boot
 #       (enable with: sudo systemctl enable qcom-sdr-modem-fw.service)
 #   - sdr-tty-closing-wait.service: no 30 s UART drain wait when the console is closed (faster reboot)
@@ -37,9 +40,10 @@ echo "[2/2] installing (sudo password)"
 ssh -t "${SSHO[@]}" "$HOST" 'set -e
 sudo sh -c "
   chown -R root:root /tmp/sdr_rootfs
-  cp -a /tmp/sdr_rootfs/etc/modprobe.d/. /etc/modprobe.d/
+  install -m 644 /tmp/sdr_rootfs/etc/modprobe.d/blacklist-audio-unstable.conf /etc/modprobe.d/blacklist-audio-unstable.conf.disabled
   mkdir -p /etc/qcom-sdr /var/lib/qcom-sdr/modem
   [ -f /etc/qcom-sdr/modem-fw.conf ] || cp /tmp/sdr_rootfs/etc/qcom-sdr/modem-fw.conf /etc/qcom-sdr/
+  [ -f /etc/qcom-sdr/sdrd.conf ] || cp /tmp/sdr_rootfs/etc/qcom-sdr/sdrd.conf /etc/qcom-sdr/
   cp -a /tmp/sdr_rootfs/usr/local/sbin/. /usr/local/sbin/
   cp -a /tmp/sdr_rootfs/etc/systemd/system/. /etc/systemd/system/
   if [ -d /tmp/sdr_rootfs/lib/modules ]; then cp -a /tmp/sdr_rootfs/lib/modules/. /lib/modules/ && depmod -a '$KREL'; fi

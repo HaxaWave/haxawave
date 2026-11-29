@@ -14,11 +14,22 @@ Abbreviations are explained in the [glossary](../README.md#glossary).
 
 ![Sample stream](stream.svg)
 
-`sdrd` on the phone sets up the modem (firmware, test mode, tuning, gain,
-filter, sample rate) and starts a small program on the modem's DSP, which copies
-the received samples into a ring buffer in RAM. `sample_server` sends them over
-TCP to your PC, where the SoapySDR driver (`driver=qcom`) hands them to the
-application. The driver controls `sdrd` over a second TCP connection.
+`sdrd` on the phone sets up the modem (test mode, tuning, gain, filter, sample
+rate) and starts a small program on the modem's DSP, which copies the received
+samples into a ring buffer in RAM. `sample_server` sends them over TCP to your
+PC, where the SoapySDR driver (`driver=qcom`) hands them to the application.
+The driver controls `sdrd` over a second TCP connection.
+
+The program runs on the **hotpatch worker thread** (`../hotpatch`): a thread that
+`hotpatch-apply` starts on the DSP of the running firmware - the stock image or
+a custom build alike - without modifying the firmware. The thread keeps the
+stream's ring buffer in a memory region the kernel reserved for it, and the
+programs call firmware functions through a table (`../hotpatch/IAT_DESIGN.md`)
+that `hotpatch-apply` fills for the firmware in memory: one `dsp_blobs.bin` for
+every firmware. Which firmware that is, is sdrd's setting: `FIRMWARE=stock|custom`
+in `/etc/qcom-sdr/sdrd.conf` (default stock; `sudo qcom-sdr-sdrd-fw custom` to
+change it). At every stream start sdrd looks at what the modem runs and switches
+it to that firmware only when another one runs.
 
 - Receive only, one channel, **7.2 - 11.25 and 14.4 - 14.8 MS/s** (default
   7.68). Formats: `CF32` and `CS16`. The modem delivers 20 bits per complex
@@ -32,10 +43,15 @@ application. The driver controls `sdrd` over a second TCP connection.
   offered; above it records would be lost after about two minutes.
 - While streaming, the modem is in the LTE factory test mode: ModemManager is
   stopped and masked (otherwise NetworkManager starts it again and the modem
-  crashes) and there is no mobile data or telephony. Stopping the stream does
-  not bring them back; run
+  crashes) and there is no mobile data or telephony. `sdrd` leaves the test mode
+  by itself `IDLE_ONLINE` seconds (60 by default) after the stream stopped, and
+  when the service is stopped: the modem works normally again and ModemManager
+  is started (about 10 s; the next stream start enters the test mode again,
+  about 10 s as well). The `ONLINE` command does it at once. Set
+  `IDLE_ONLINE=0` in `/etc/qcom-sdr/sdrd.conf` to stay in the test mode until the
+  modem restarts (the old behaviour: then run
   `sudo systemctl unmask --runtime ModemManager && sudo systemctl start ModemManager`
-  or reboot the phone.
+  after a restart of the modem, or reboot the phone).
 
 ## Controls
 
@@ -104,12 +120,15 @@ method does not change what you see, only the sensitivity: it differs by up to
 
 ## Requirements
 
-- The phone runs Nura with a slightly patched kernel (`/dev/mem`, DIAG port) and
-  the custom modem firmware, both installed as described in `../pmos` and
-  `../firmware`, and is reachable over the USB network (default `172.16.42.1`).
+- The phone runs Nura with the slightly patched kernel (`/dev/mem`, DIAG port,
+  the 96 MiB modem region), installed as described in `../pmos`; the hotpatch
+  of the firmware it runs (`../hotpatch`: the stock image needs no firmware
+  install, a custom one `../firmware`); and is reachable over the USB network
+  (default `172.16.42.1`).
 - Build host: Docker, python3, cmake, a C++ compiler, the SoapySDR development
-  files (Debian/Ubuntu: `libsoapysdr-dev`), and the firmware build directory
-  from `../firmware/build.sh`.
+  files (Debian/Ubuntu: `libsoapysdr-dev`), and a firmware build directory from
+  `../firmware/build.sh` (the receiver tables `wtr_luts.bin` are read from that
+  image; the DSP programs themselves need no image).
 
 ## Build
 
@@ -117,55 +136,27 @@ method does not change what you see, only the sensitivity: it differs by up to
 ./build.sh [WORKDIR]      # WORKDIR as given to ../firmware/build.sh
 ```
 
-Output in `WORKDIR/sdr`: `dsp_blobs.bin` (the DSP programs, linked for exactly
-your firmware build), `wtr_luts.bin` (receiver gain and filter tables read from
-the firmware image), `ccs_tune.bin` (the tuning scripts, copied from `data/`),
-`sdrd`, `sample_server` (static aarch64) and `libqcomSupport.so` (the host
-driver). The DSP programs must come from the same build as the firmware that
-runs on the phone (see "Keeping dsp_blobs.bin matched to the firmware" below).
+Output in `WORKDIR/sdr`: `dsp_blobs.bin` (the DSP programs: no firmware address
+in them, one file for every firmware), `wtr_luts.bin` (receiver gain and filter
+tables read from the firmware image), `ccs_tune.bin` (the tuning scripts, copied
+from `data/`), `sdrd`, `sample_server` (static aarch64) and `libqcomSupport.so`
+(the host driver). With `HOTPATCH_CAVE=0x........` (a dead-code window of that
+image, `../hotpatch/README.md`) it also builds `hotpatch/custom/`, the hotpatch
+manifest of this firmware build; for the stock image see `../hotpatch`.
 
-## Keeping dsp_blobs.bin matched to the firmware
+## The DSP programs and the firmware
 
 `dsp_blobs.bin` is a handful of small Hexagon programs (`dsp/*.s`, `dsp/*.c`)
-that `sdrd` copies into the sandbox's scratch area and runs on the modem DSP.
-They call a few firmware functions directly (`modem_mem_alloc`, the receive
-chip's PLL calculator, the firmware's own DMA queue, ...), and on Hexagon a
-direct call has its target address encoded in the instruction itself: `build.sh`
-resolves these addresses once, from an `nm` listing of the exact firmware image
-you built (`dsp/build_blobs.py`), and bakes them into the blob.
-
-This makes `dsp_blobs.bin` valid only for that exact firmware build. A
-different build -- even one that changes something unrelated, far from any of
-these functions -- can shift where they end up in memory (the linker places
-everything after the change at a new address). If you install a `dsp_blobs.bin`
-that was built for different firmware than what is actually running, the blobs
-still run, just at the wrong place: calls land a few instructions into the
-right function (or into something else entirely) and the results are wrong in
-whatever way that happens to produce, typically "modem heap allocation failed"
-or a timeout with no other symptom. Nothing fails loudly on its own, because
-nothing on the DSP knows that the addresses are wrong.
-
-To catch this instead of debugging a confusing symptom, `build_blobs.py` also
-takes `--fw-sha256sums PIL_DIR/SHA256SUMS` (written by `../firmware/build.sh`
-next to the image it just built) and bakes a fingerprint of that file into
-`dsp_blobs.bin`'s header. `install_firmware.sh` installs the same `SHA256SUMS`
-next to `modem.mdt` on the phone. Before using the modem, `sdrd` reads that
-file and refuses to run any blob if its fingerprint does not match, with a
-clear message:
-
-```
-dsp_blobs.bin does not match the installed firmware (/var/lib/qcom-sdr/modem/SHA256SUMS):
-rebuild and reinstall both together (release/sdr/build.sh, then install.sh and install_firmware.sh)
-```
-
-Both `build.sh` steps already do this automatically (`firmware/build.sh` first,
-then `sdr/build.sh` with the same `WORKDIR`): the normal build/install sequence
-in `../firmware/README.md` and this file is always consistent. This check exists
-for everything else -- an ad hoc rebuild of just one patch, a firmware file
-swapped in by hand, an old `dsp_blobs.bin` left over from testing -- where it is
-easy to update the firmware and forget that `dsp_blobs.bin` depends on it too.
-`sdrd --fw-dir DIR` points the check at a different firmware install directory
-(default `/var/lib/qcom-sdr/modem`) if you ever need that.
+that `sdrd` copies into the worker thread's scratch area and runs on the modem
+DSP. They call firmware functions (`modem_mem_alloc`, the receive chip's PLL
+calculator, the firmware's own DMA queue, ...) through the Import Address Table
+in IMEM, not through addresses baked into the code, and they are position
+independent: the file is the same whatever firmware runs, and a program whose
+table slots are empty for that firmware is simply not run (`../hotpatch/IAT_DESIGN.md`).
+So there is nothing to keep matched any more - the table belongs to the
+firmware, the file does not. `hotpatch-apply` fills the table from the manifest
+of the firmware it finds in memory; `sdrd` refuses a file made by an older
+`build_blobs.py` for one firmware build ("bad blob file": rebuild it).
 
 ## Install
 
@@ -173,9 +164,12 @@ easy to update the firmware and forget that `dsp_blobs.bin` depends on it too.
 ./install.sh [WORKDIR] [user@HOST]
 ```
 
-Copies the service to the phone (`/usr/lib/sdr`), enables `sdr-sdrd.service` and
-installs the driver into the SoapySDR modules directory of this PC. SSH (with
-the password of the phone user) is used only for this installation.
+Copies the service to the phone (`/usr/lib/sdr`), installs `hotpatch-apply` and
+- when `WORKDIR/sdr/hotpatch/` exists - the hotpatch of that firmware under
+`/usr/lib/hotpatch/<name>/`, enables `sdr-sdrd.service` (its `ExecStartPre`
+starts the worker thread) and installs the driver into the SoapySDR modules
+directory of this PC. SSH (with the password of the phone user) is used only for
+this installation.
 
 ## Use
 
@@ -190,10 +184,12 @@ boot about 3 s, later about 1.5 s) starts the modem test mode. No SSH is needed
 for streaming.
 
 After a reboot of the phone, `./start.sh` waits for the service and checks that
-the driver lists the device. The phone keeps the stock modem firmware after a
-reboot unless `qcom-sdr-modem-fw.service` is enabled (see `../firmware`);
-`./start.sh --switch` loads the custom firmware and starts `sdr-sdrd` over SSH
-(the modem is restarted once).
+the driver lists the device. sdrd works with the firmware named in its
+configuration (stock by default): when the phone booted another one (the custom
+firmware with `qcom-sdr-modem-fw.service`, see `../firmware`), the first stream
+switches the modem to it (one restart); the worker thread for it is started by the
+service. The hotpatch of both firmwares can be installed side by side
+(`/usr/lib/hotpatch/stock`, `/usr/lib/hotpatch/custom`).
 
 Control protocol (TCP 5701, text lines): `HELLO`, `BANDS`, `TUNE <Hz>`,
 `GAIN <0-5>`, `BW <MHz>`, `START`, `STOP`, `STATUS` (described at the top of
@@ -219,21 +215,31 @@ times per second.
 
 ## Service options
 
-`sdrd` (unit `sdr-sdrd.service`): `--idle-stock SECONDS` returns the modem to
-the stock firmware and starts ModemManager that many seconds after the last
-stream stopped (default: never; experimental, every return to stock adds a modem
-restart); `--queue-mb N` size of the sender queue (default 4 MB = 0.1 s at 14.8
-MS/s; a client that falls behind loses records instead of getting everything
-late). Put them in an `ExecStart=` override (`systemctl edit sdr-sdrd`).
+`sdrd` (unit `sdr-sdrd.service`): `--firmware stock|custom` the firmware to work
+with, instead of `FIRMWARE` in `/etc/qcom-sdr/sdrd.conf` (`--config FILE` names
+another file); the file is read at every stream start, so
+`sudo qcom-sdr-sdrd-fw custom` takes effect with the next stream and needs no
+restart. `IDLE_ONLINE=N` in the same file (or `--idle-online N`): seconds
+without a stream after which `sdrd` leaves the test mode (see above; 0: never).
+`--queue-mb N` size of the sender queue
+(default 4 MB = 0.1 s at 14.8 MS/s; a client that falls behind loses records
+instead of getting everything late); `--thread-state FILE` where `hotpatch-apply`
+records the worker thread (default `/run/sdr/hotpatch_thread`);
+`--hotpatch-apply PATH` the starter sdrd runs when there is no thread (default
+`/usr/local/bin/hotpatch-apply`); `--moving-ms N` how long a writer head may
+stand still before a start is retried. Put them in an `ExecStart=` override
+(`systemctl edit sdr-sdrd`).
 
 ## Notes
 
-- Restart of the modem (for example after a crash):
-  `sudo systemctl restart sdr-sdrd` on the phone; the service notices the
-  restart itself the next time a stream is started.
-- The modem heap is small and never freed. The service keeps its 3 MiB block
-  across service restarts (`/run/sdr/block`); after a reboot of the phone it
-  allocates a fresh block.
+- Restart of the modem (for example after a crash): the next `START` notices
+  it, drops what it knew, starts the worker thread again through
+  `hotpatch-apply` (which restarts the modem once when the FTM hook has to be
+  set again) and goes on; `sudo systemctl restart sdr-sdrd` does the same.
+- The stream's block (3 MiB, 951 records: control block, ring, the program's
+  stack) is a fixed chunk of the worker thread's memory region, not modem
+  heap: nothing is allocated, and a restart of the service finds a copy
+  program that is still running there and stops it.
 - Starting a stream right after the modem finishes registering on a real cell
   can take a few seconds longer than usual: the modem can briefly refuse to
   enter the test mode while it is still in the middle of an RRC/registration

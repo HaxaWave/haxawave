@@ -8,14 +8,19 @@
 # Needs: Docker, python3, and for the host driver cmake, a C++ compiler and the SoapySDR development files
 # (Debian/Ubuntu: libsoapysdr-dev). The phone programs are cross-compiled inside a Docker container.
 # Optional: DOCKER_ARGS (extra docker options);  HEXAGON_TOOLS = directory that CONTAINS 6.4.06.a (default: the one firmware/build.sh unpacked in WORKDIR).
+#   HOTPATCH_CAVE=0x........  also build the hotpatch manifest of this firmware image (../hotpatch: the worker thread
+#                             the DSP programs run on). The cave is a window of at least 3 KiB of dead code in this
+#                             image (the thread's entry and the programs' scratch), found by static analysis - see
+#                             ../hotpatch/README.md, "The cave".
 #
 # Output in WORKDIR/sdr:
-#   dsp_blobs.bin    DSP programs linked for exactly this firmware build
+#   dsp_blobs.bin    DSP programs (no firmware address in them: one file for every firmware)
 #   wtr_luts.bin     receiver gain / filter tables read from the firmware image
 #   ccs_tune.bin     receiver tuning scripts (copied from data/)
 #   sdrd             phone service (static aarch64)
 #   sample_server    phone sample sender (static aarch64)
 #   libqcomSupport.so  SoapySDR driver for this host
+#   hotpatch/<name>/ with HOTPATCH_CAVE: the manifest and modules of this firmware, for hotpatch-apply
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 W=$(readlink -f "${1:-${TMPDIR:-/tmp}/modem-fw-build}")
@@ -30,9 +35,16 @@ if docker info >/dev/null 2>&1; then DOCKER=(docker); else DOCKER=(sudo docker);
 
 echo "[1/3] DSP programs"
 "$HEX/6.4.06.a/gnu/bin/hexagon-nm" -S "$ELF" > "$OUT/image.nm"
-python3 "$HERE/dsp/build_blobs.py" --tools "$HEX/6.4.06.a" --nm "$OUT/image.nm" --fw-sha256sums "$SHA256SUMS" --out "$OUT/dsp_blobs.bin"
+python3 "$HERE/dsp/build_blobs.py" --tools "$HEX/6.4.06.a" --out "$OUT/dsp_blobs.bin"
 cp "$HERE/data/ccs_tune.bin" "$OUT/ccs_tune.bin"
 python3 "$HERE/dsp/build_luts.py" --nm "$OUT/image.nm" --elf "$ELF" --out "$OUT/wtr_luts.bin"
+if [ -n "${HOTPATCH_CAVE:-}" ]; then
+  echo "[1/3] hotpatch manifest of this image (cave $HOTPATCH_CAVE)"
+  "$HERE/../hotpatch/build-manifest.sh" --split "$(dirname "$SHA256SUMS")" --ref "$ELF" \
+    --set ftm_common_get_aclr="$HOTPATCH_CAVE" --out "$OUT/hotpatch/custom" --tools "$HEX/6.4.06.a"
+else
+  echo "[1/3] hotpatch manifest: not built (set HOTPATCH_CAVE=0x........ - the dead-code window of this image, ../hotpatch/README.md)"
+fi
 
 echo "[2/3] phone programs (Docker, cross-compiled for aarch64, static)"
 # shellcheck disable=SC2086,SC2016  # DOCKER_ARGS: several options, split on purpose; $p and $(...) expand in the container

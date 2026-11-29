@@ -3,9 +3,12 @@
 Installs the official Nura image (formerly postmarketOS) with a small set of
 changes needed to work with the modem:
 
-- **modem (`mpss`) region 80 -> 88 MiB (`0x8e800000`, size `0x5800000`)**
-  - Where: `kernel/patches/0001-*.patch` (DTS)
-  - Purpose: room for custom modem firmware images
+- **modem (`mpss`) region 80 -> 88 -> 96 MiB (`0x8e800000`, size `0x6000000`)**
+  - Where: `kernel/patches/0001-*.patch` and `0004-*.patch` (DTS)
+  - Purpose: room for custom modem firmware images (88 MiB), and the 8 MiB above them
+    (`0x94000000`..`0x94800000`) for the SDR's DSP worker thread (haxawave `hotpatch/`): its
+    control block and DMA ring live there, mapped by the DSP itself, so the kernel must not use them.
+    Neither the stock image (ends at `0x93800000`) nor a custom one reaches that window.
 - **`CONFIG_STRICT_DEVMEM=n`**
   - Where: `kernel/kbuild_inner.sh`
   - Purpose: `mmap` of `/dev/mem` on any physical address, including modem RAM
@@ -20,15 +23,24 @@ changes needed to work with the modem:
     which manufacturers tune the radio) that sample streaming uses; the module
     is built with the kernel and installed into
     `/lib/modules/6.12.1-msm8916/updates/`
-- **audio module blacklist, firmware switch script, console fix**
+- **firmware switch scripts, console fix; the audio blacklist installed disabled**
   - Where: `rootfs/`, installed by `install_config.sh`
-  - Purpose: stable boot; switching the modem to a custom firmware image
-  - The audio blacklist is needed only when the modem firmware is switched while
-    the phone runs (the modem is restarted through remoteproc, and the audio
-    drivers do not survive that). If the phone boots straight into the custom
-    firmware (`qcom-sdr-modem-fw.service` enabled), the blacklist is not needed
-    and sound works normally: remove
-    `/etc/modprobe.d/blacklist-audio-unstable.conf` and reboot.
+  - Purpose: switching the modem to a custom firmware image
+    (`qcom-sdr-switch-fw`: stops q6voiced for the modem restart - its Q6 traffic
+    makes the remoteproc stop block - and gives up with a reason instead of
+    hanging when the kernel's remoteproc control is wedged), and telling the
+    sample service which firmware to work
+    with (`qcom-sdr-sdrd-fw stock|custom`, kept in `/etc/qcom-sdr/sdrd.conf`; sdrd
+    switches the modem to it when another one runs)
+  - The audio drivers are not blacklisted (sound works). The blacklist of the
+    unstable mainline audio modules is installed as
+    `/etc/modprobe.d/blacklist-audio-unstable.conf.disabled`: the modem's
+    restarts reshuffle its devices on the AP side, and with the audio drivers
+    loaded the kernel has oopsed on that (a udev worker; PID 1 then hangs) -
+    once, on two restarts in a row (2026-11-30). The sample service avoids
+    the restart at boot (`hotpatch-apply --no-restart`: the stub flushes the
+    DSP caches). To enable the blacklist: remove the `.disabled` suffix and
+    reboot.
 
 The rest of the kernel configuration is taken from the official kernel (read
 from the configuration embedded in its `vmlinuz`), so the kernel release stays

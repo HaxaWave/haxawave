@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // sdrd.cpp -- phone-side daemon of the SDR sample stream. Runs as root on the phone (systemd), controlled over TCP.
 //
-// It talks to the sandbox task of the custom modem firmware through /dev/mem, brings the modem into the LTE factory
-// test mode through the DIAG channel, configures and starts the DMA copy program on the DSP, and runs `sample_server`
-// (which serves the sample records over a second TCP connection). Samples never pass through this process.
+// It talks to the hotpatch worker thread on the modem's DSP (../hotpatch) through /dev/mem, brings the modem into the
+// LTE factory test mode through the DIAG channel, configures and starts the DMA copy program on the DSP, and runs
+// `sample_server` (which serves the sample records over a second TCP connection). Samples never pass through this
+// process.
 //
 // Control protocol (TCP, default port 5701): one text command per line, one reply line starting with "OK" or "ERR".
 //   HELLO        -> OK sdrd 5 fs=<Hz> fc=<Hz> port=<sample port> rec=3232
@@ -23,6 +24,8 @@
 //   START        -> brings up the test mode on the tuned channel, starts the copy program and the sample server;
 //                   the client then connects to <sample port>
 //   STOP         -> stops the copy program and the sample server
+//   ONLINE       -> OK online: leaves the test mode (the modem works normally again and ModemManager is started);
+//                   the next START enters it again. Done by itself after IDLE_ONLINE seconds without a stream
 //   STATUS       -> OK state=<idle|running> rate=<Hz> band=<b> earfcn=<n> fc=<Hz> gain=<s> bw=<name> port=<rf port>
 //                   records=<n> late=<n> slips=<n> clients=<n>
 //
@@ -60,13 +63,29 @@ static double    std_round(double v)
 
 // ---------------- configuration
 static const char*  g_blobs_path  = "/usr/lib/sdr/dsp_blobs.bin";
-static const char*  g_fw_dir      = "/var/lib/qcom-sdr/modem"; // where the custom modem firmware is installed
 static const char*  g_server_path = "/usr/lib/sdr/sample_server";
+static const char*  g_thread_state = "/run/sdr/hotpatch_thread"; // written by hotpatch-apply: where the thread is
+static const char*  g_hotpatch_apply = "/usr/local/bin/hotpatch-apply"; // starts the thread when it is not running
+// The firmware this service works with: FIRMWARE=stock|custom in g_sdrd_conf (set it with qcom-sdr-sdrd-fw), default
+// stock; --firmware overrides the file. Read again at every START, so a change takes effect with the next stream.
+static const char*  g_sdrd_conf    = "/etc/qcom-sdr/sdrd.conf";
+static const char*  g_fw_switch    = "/usr/local/sbin/qcom-sdr-switch-fw"; // switches the modem between the two
+static const char*  g_fw_option    = 0;                                    // --firmware stock|custom
+static int          g_idle_online  = -1;   // --idle-online N: seconds without a stream before the test mode is left; -1: IDLE_ONLINE of the file
+static double       g_idle_since   = 0;    // when the stream last stopped (0: not idle / nothing to leave)
 static int          g_ctl_port = 5701, g_data_port = 5700;
 static const u32    DEFAULT_EARFCN = 1940; // band 3, 1879.0 MHz
 static const char*  g_luts_path    = "/usr/lib/sdr/wtr_luts.bin";
 static const double FS_DEFAULT     = 7.68e6;
-static const u32    REC_BYTES = 3232, RING_RECS = 900, LOG_BYTES = 4096, BLOCK_BYTES = 3145728;
+// The copy program's block holds the control block (log), the output record ring, and the program's stack at its end.
+// It is a fixed chunk of the region the worker thread mapped (region + ring_off, identity mapped: its DSP address
+// equals its physical one), not modem heap: BLOCK_BYTES is what sdrd passes to mcdma (arg b, the program puts its stack
+// at the block's end); RING_RECS leaves the stack room below it. The chunk runs from ring_off (1 MiB) to the end of
+// the thread's 4 MiB mapping: 3 MiB, as the old custom-firmware stream's block (951 records with the stack margin).
+static const u32 REC_BYTES = 3232, LOG_BYTES = 4096;
+static const u32 STACK_MARGIN = 0x10000;                              // 64 KiB for the program's stack at the block end
+static const u32 BLOCK_BYTES = 0x300000;                              // 3 MiB, inside the thread's 4 MiB mapping
+static const u32 RING_RECS   = (BLOCK_BYTES - LOG_BYTES - STACK_MARGIN) / REC_BYTES;
 
 static void logf_(const char* f, ...)
 {
@@ -90,19 +109,21 @@ static double now_s()
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
 
-// ---------------- sandbox access (/dev/mem)
+// ---------------- the worker thread (/dev/mem)
+// hotpatch-apply starts the thread (hotpatch/entry.c) and leaves its addresses in g_thread_state: the control block and
+// the alive counter by physical address (in the region the thread mapped), the scratch (the program window, dead code of
+// the image) by image address. Every DSP program is loaded into the scratch and run with the thread's CALL_FN.
 static int       g_mem = -1;
 static u64       g_base_pa, g_size;
-static u32       g_ctrl_va, g_scratch_va, g_counter_va;
+static u32       g_scratch_va;
 static u64       g_ctrl_pa;
+static u64       g_counter_pa;             // the alive counter (in the region, next to the control block)
+static u64       g_region_pa = 0, g_ring_off = 0; // the thread's region and where the copy program's block sits in it
 static const u32 BASE_VA = 0xC0000000u;
 
-// IMEM table published by the rf_sandbox task: {'SBFR', version, &control block, &scratch area, &task counter, ...}
-static const u64 SB_IMEM_TABLE_PA = 0x08600F00u;
-static const u32 SB_IMEM_MAGIC = 0x52464253u, SB_IMEM_VERSION = 1; // "SBFR"
-static const u32 SB_CTRL_MAGIC = 0x58424452u;                      // "RDBX"
-// words of the rf_sandbox control block (rf_sandbox_task.h)
-enum { SB_MAGIC = 0, SB_SEQ = 1, SB_ACK = 2, SB_CMD = 3, SB_STATUS = 6, SB_RESULT = 7, SB_PERIOD_MS = 9, SB_DATA = 10 };
+static const u32 SB_CTRL_MAGIC = 0x58424452u; // "RDBX"
+// words of the control block (the protocol of the rf_sandbox task, rf_sandbox_task.h; the thread speaks it too)
+enum { SB_MAGIC = 0, SB_SEQ = 1, SB_ACK = 2, SB_CMD = 3, SB_STATUS = 6, SB_RESULT = 7, SB_DATA = 10 };
 static const u32 SB_CMD_CALL_FN    = 29;
 static const u32 REG_WRITE_REFUSED = 0xDEAD0001u; // reply of the reg_write program for a register it does not allow
 
@@ -129,6 +150,59 @@ static u64 phys(u32 a)
     return (a >= BASE_VA && a < BASE_VA + g_size) ? (u64)a - BASE_VA + g_base_pa : (u64)a;
 }
 
+// Import Address Table (hotpatch/IAT_DESIGN.md): the DSP programs use firmware addresses through the words of this
+// table in IMEM, not through linked addresses. IAT_SLOT_* must match IAT in hotpatch/resolve_addrs.py; hotpatch-apply
+// fills the table for the firmware that runs (sdrd never writes it).
+static const u64 IAT_PA        = 0x08600F54u;
+static const int IAT_MAX_SLOTS = 10;
+enum {
+    IAT_SLOT_MODEM_MEM_ALLOC               = 0,
+    IAT_SLOT_RFLTE_NV_SET_CARD_DEFAULTS    = 2,
+    IAT_SLOT_WTR4905_CALC_PLL_PROGRAMMING  = 3,
+    IAT_SLOT_RFLM_CCS_SEND_COMMON_RF_EVENT = 4,
+    IAT_SLOT_QURT_SYSCLOCK_GET_HW_TICKS    = 5,
+    IAT_SLOT_RF_CCS_TRANSACTION_DONE       = 6,
+    IAT_SLOT_MC_QTAIL                      = 7,
+    IAT_SLOT_MC_ENQ                        = 8,
+    IAT_SLOT_QURT_MAPPING_CREATE           = 9  // the worker thread itself: not used by any program here
+};
+// A DSP program that uses a firmware address through a slot that holds 0 would jump to or write at address 0.
+static bool iat_ready(const char* program)
+{
+    static const struct {
+        const char* program;
+        int         slots[3]; // -1 ends the list
+    } NEEDS[] = { { "mem_alloc", { IAT_SLOT_MODEM_MEM_ALLOC, -1 } },
+                  { "nv_bands", { IAT_SLOT_RFLTE_NV_SET_CARD_DEFAULTS, -1 } },
+                  { "pll_calc", { IAT_SLOT_WTR4905_CALC_PLL_PROGRAMMING, -1 } },
+                  { "ccs_replay", { IAT_SLOT_RFLM_CCS_SEND_COMMON_RF_EVENT, IAT_SLOT_RF_CCS_TRANSACTION_DONE, -1 } },
+                  { "mcdma", { IAT_SLOT_QURT_SYSCLOCK_GET_HW_TICKS, IAT_SLOT_MC_QTAIL, IAT_SLOT_MC_ENQ } } };
+    for (size_t i = 0; i < sizeof NEEDS / sizeof NEEDS[0]; i++) {
+        if (strcmp(program, NEEDS[i].program))
+            continue;
+        for (int k = 0; k < 3 && NEEDS[i].slots[k] >= 0; k++)
+            if (!rd32pa(IAT_PA + 4 * NEEDS[i].slots[k])) {
+                logf_("%s: IAT slot %d is empty (the firmware address is unknown): not running it", program,
+                      NEEDS[i].slots[k]);
+                return false;
+            }
+    }
+    return true;
+}
+
+// A field of the state file (JSON, flat): a bare integer after the ':'. sdrd has no JSON parser.
+static bool read_field(const char* buf, const char* key, u64* out)
+{
+    const char* p = strstr(buf, key);
+    if (!p)
+        return false;
+    p = strchr(p, ':');
+    if (!p)
+        return false;
+    *out = strtoull(p + 1, 0, 0);
+    return true;
+}
+static long long modem_generation();
 static bool find_modem_region()
 {
     glob_t g;
@@ -152,7 +226,9 @@ static bool find_modem_region()
     g_size    = ((u64)w[2] << 32) | w[3];
     return true;
 }
-static bool sandbox_init()
+// Opens /dev/mem and reads where the worker thread is (g_thread_state, written by hotpatch-apply). False when there is
+// no state file or the control block has no magic - the thread is not running, see ensure_thread().
+static bool thread_init()
 {
     if (g_mem < 0)
         g_mem = open("/dev/mem", O_RDWR | O_SYNC);
@@ -164,15 +240,36 @@ static bool sandbox_init()
         logf_("no modem memory region in the device tree");
         return false;
     }
-    u32 t[6];
-    if (!mem_read(SB_IMEM_TABLE_PA, t, sizeof t) || t[0] != SB_IMEM_MAGIC || t[1] != SB_IMEM_VERSION)
+    FILE* f = fopen(g_thread_state, "r");
+    if (!f) {
+        logf_("no state file %s: the worker thread is not running (hotpatch-apply starts it)", g_thread_state);
         return false;
-    g_ctrl_va    = t[2];
-    g_scratch_va = t[3];
-    g_counter_va = t[4];
-    g_ctrl_pa    = phys(g_ctrl_va);
-    return rd32pa(g_ctrl_pa + 4 * SB_MAGIC) == SB_CTRL_MAGIC;
+    }
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    u64 ctrl = 0, scratch = 0, counter = 0, region = 0, ring_off = 0, gen = 0;
+    if (!read_field(buf, "\"ctrl_pa\"", &ctrl) || !read_field(buf, "\"scratch_va\"", &scratch) ||
+        !read_field(buf, "\"region_pa\"", &region) || !read_field(buf, "\"ring_off\"", &ring_off)) {
+        logf_("%s lacks ctrl_pa / scratch_va / region_pa / ring_off: written by an older hotpatch-apply?", g_thread_state);
+        return false;
+    }
+    read_field(buf, "\"counter_pa\"", &counter);
+    g_ctrl_pa    = ctrl;
+    g_scratch_va = (u32)scratch;
+    g_counter_pa = counter ? counter : ctrl + 0x30; // the alive counter sits at +0x30 of the control block (entry.c)
+    g_region_pa  = region;
+    g_ring_off   = ring_off;
+    if (rd32pa(g_ctrl_pa + 4 * SB_MAGIC) != SB_CTRL_MAGIC) {
+        logf_("no control block magic at %#llx (the worker thread is not running)", (unsigned long long)g_ctrl_pa);
+        return false;
+    }
+    if (read_field(buf, "\"gen\"", &gen) && gen != (u64)modem_generation())
+        logf_("the state file is from an earlier modem boot: the worker thread of that boot is gone");
+    return true;
 }
+
 struct Ctrl {
     u32 w[26];
 };
@@ -194,11 +291,11 @@ static bool wait_done(double sec)
         msleep(1);
     }
 }
-static bool sandbox_cmd(u32 cmd, u32 a0, u32 a1, u32 d0, u32 d1, bool async_)
+static bool thread_cmd(u32 cmd, u32 a0, u32 a1, u32 d0, u32 d1, bool async_)
 {
     Ctrl c;
     if (!ctrl_get(&c) || c.w[SB_SEQ] != c.w[SB_ACK]) {
-        logf_("sandbox busy");
+        logf_("the worker thread is busy");
         return false;
     }
     u32 h[3] = { cmd, a0, a1 }; // cmd, arg0, arg1
@@ -219,17 +316,10 @@ struct Blob {
 };
 static Blob g_blobs[8];
 static int  g_nblobs;
-// FNV-1a, 64-bit (must match dsp/build_blobs.py's fnv1a64()). Used only to tell a blob file apart from the firmware
-// build it was made for, not as a security boundary: a short, simple, well-known hash is enough for that.
-static u64 fnv1a64(const void* p, size_t n)
-{
-    const unsigned char* b = (const unsigned char*)p;
-    u64                  h = 0xcbf29ce484222325ull;
-    for (size_t i = 0; i < n; i++)
-        h = (h ^ b[i]) * 0x100000001b3ull;
-    return h;
-}
-static u64 g_fw_fingerprint = 0; // of dsp_blobs.bin: the firmware build it was made for (see check_fw_fingerprint())
+// The programs hold no firmware address (they go through the IAT) and are position independent, so one dsp_blobs.bin
+// serves every firmware: there is nothing to match against the installed image. File format "SDR3" (dsp/build_blobs.py):
+// "SDR3", u32 count, u64 firmware fingerprint (always 0: a legacy field), then per program {char name[16]; u32 entry
+// (offset of the entry point in the code); u32 size; u32 offset}, then the code bytes.
 static bool load_blobs()
 {
     FILE* f = fopen(g_blobs_path, "rb");
@@ -241,18 +331,21 @@ static bool load_blobs()
     long n = ftell(f);
     fseek(f, 0, SEEK_SET);
     unsigned char* b = (unsigned char*)malloc(n);
-    if (fread(b, 1, n, f) != (size_t)n) {
+    if (!b || fread(b, 1, n, f) != (size_t)n) {
+        free(b);
         fclose(f);
         return false;
     }
     fclose(f);
     u32 cnt;
     memcpy(&cnt, b + 4, 4);
-    if (memcmp(b, "SDR2", 4) || cnt > 8) {
-        logf_("bad blob file (wrong format or built by an older dsp/build_blobs.py: rebuild it)");
+    u64 fingerprint;
+    memcpy(&fingerprint, b + 8, 8);
+    if (memcmp(b, "SDR3", 4) || cnt > 8 || fingerprint) {
+        logf_("bad blob file (wrong format, or built by an older dsp/build_blobs.py for one firmware build: rebuild it)");
+        free(b);
         return false;
     }
-    memcpy(&g_fw_fingerprint, b + 8, 8);
     for (u32 i = 0; i < cnt; i++) {
         const unsigned char* e = b + 16 + 28 * i;
         Blob&                k = g_blobs[i];
@@ -262,37 +355,15 @@ static bool load_blobs()
         memcpy(&k.entry, e + 16, 4);
         memcpy(&k.size, e + 20, 4);
         memcpy(&off, e + 24, 4);
-        if (off + k.size > (u32)n || k.size > 0x800)
+        if (off + k.size > (u32)n || k.size > 0x800) {
+            free(b);
             return false;
+        }
         k.code = (unsigned char*)malloc(k.size);
         memcpy(k.code, b + off, k.size);
     }
     g_nblobs = (int)cnt;
     free(b);
-    return true;
-}
-// Reads the phone's installed-firmware fingerprint (SHA256SUMS, installed next to modem.mdt by
-// install_firmware.sh) and compares it with the one dsp_blobs.bin was built for. A mismatch means dsp_blobs.bin's
-// DSP programs were linked against different addresses than the firmware actually running now -- running them
-// anyway silently calls the wrong code (see ../README.md, "Keeping dsp_blobs.bin matched to the firmware").
-static bool check_fw_fingerprint()
-{
-    char path[512];
-    snprintf(path, sizeof path, "%s/SHA256SUMS", g_fw_dir);
-    FILE* f = fopen(path, "rb");
-    if (!f) {
-        logf_("cannot open %s: skipping the dsp_blobs.bin / firmware match check", path);
-        return true;
-    }
-    unsigned char buf[8192];
-    size_t        n = fread(buf, 1, sizeof buf, f);
-    fclose(f);
-    if (fnv1a64(buf, n) != g_fw_fingerprint) {
-        logf_("dsp_blobs.bin does not match the installed firmware (%s): rebuild and reinstall both together "
-              "(release/sdr/build.sh, then install.sh and install_firmware.sh)",
-              path);
-        return false;
-    }
     return true;
 }
 static bool have_blob(const char* name)
@@ -313,14 +384,17 @@ static bool dsp_call(const char* name, u32 a, u32 b, u32 c, u32* result, bool as
         logf_("no DSP program %s", name);
         return false;
     }
+    if (!iat_ready(name))
+        return false;
     Ctrl s;
     if (!ctrl_get(&s) || s.w[SB_SEQ] != s.w[SB_ACK]) {
-        logf_("sandbox busy: refusing to overwrite active code");
+        logf_("the worker thread is busy: refusing to overwrite active code");
         return false;
     }
     if (!mem_write(phys(g_scratch_va), k->code, k->size))
         return false;
-    if (!sandbox_cmd(SB_CMD_CALL_FN, k->entry, a, b, c, async_)) {
+    // the programs are position independent: the entry is an offset in the code, which sits at the scratch
+    if (!thread_cmd(SB_CMD_CALL_FN, g_scratch_va + k->entry, a, b, c, async_)) {
         logf_("%s: no acknowledgement", name);
         return false;
     }
@@ -498,11 +572,22 @@ static const Band  BANDS[] = { { 1, 2110.0, 0, 599 },     { 2, 1930.0, 600, 1199
                                { 8, 925.0, 3450, 3799 },  { 17, 734.0, 5730, 5849 }, { 20, 791.0, 6150, 6449 },
                                { 26, 859.0, 8690, 9039 }, { 27, 852.0, 9040, 9209 }, { 28, 758.0, 9210, 9659 } };
 static const int   NBANDS  = (int)(sizeof BANDS / sizeof BANDS[0]);
+// The firmware builds its per-band tables only for the bands in its factory mask (3, 7 and 20). Where the mask can be
+// widened (the nv_bands program exists) every band of BANDS is usable. Where it cannot (the firmware's table builder is
+// not in the IAT: its address is not known for this image), a channel of any other band makes the test mode fail: ns501
+// gets no answer and the modem's worker thread dies (bands 8 and 27 did so on the phone, on the stock image before the
+// builder was found). Such bands are not offered, and a frequency in them is tuned some other way or refused.
+static bool band_ok(int num)
+{
+    if (have_blob("nv_bands"))
+        return true;
+    return num == 3 || num == 7 || num == 20;
+}
 static const Band* band_of_earfcn(u32 e)
 {
     for (int i = 0; i < NBANDS; i++)
         if ((int)e >= BANDS[i].e_lo && (int)e <= BANDS[i].e_hi)
-            return &BANDS[i];
+            return band_ok(BANDS[i].num) ? &BANDS[i] : 0;
     return 0;
 }
 static double earfcn_to_hz(const Band* b, u32 e)
@@ -530,8 +615,10 @@ static bool         pick_channel(double hz, u32* earfcn)
     double      bd   = 1e30;
     for (int i = 0; i < NBANDS; i++) {
         const Band* b  = &BANDS[i];
-        double      lo = b->dl_low_mhz * 1e6, hi = earfcn_to_hz(b, (u32)b->e_hi);
-        double      d = hz < lo ? lo - hz : (hz > hi ? hz - hi : 0.0);
+        if (!band_ok(b->num))
+            continue;
+        double lo = b->dl_low_mhz * 1e6, hi = earfcn_to_hz(b, (u32)b->e_hi);
+        double d = hz < lo ? lo - hz : (hz > hi ? hz - hi : 0.0);
         if (d < bd) {
             bd   = d;
             best = b;
@@ -701,7 +788,7 @@ static bool force_method(const char* m, double hz, u32* earfcn, double* lo, cons
         for (int i = 0; i < NBANDS; i++)
             if (BANDS[i].num == n)
                 b = &BANDS[i];
-        if (!b)
+        if (!b || !band_ok(b->num))
             return false;
         double blo = b->dl_low_mhz * 1e6, bhi = earfcn_to_hz(b, (u32)b->e_hi);
         if (hz < blo - REACH || hz > bhi + REACH)
@@ -744,10 +831,16 @@ static const Route ROUTES[] = { { 735.0, 755.0, 0, 0 },   { 755.0, 785.0, 28, 0 
 static const int   NROUTES  = (int)(sizeof ROUTES / sizeof ROUTES[0]);
 static bool        choose_route(double hz, u32* earfcn, double* lo, const FreeRange** R)
 {
+    // Free tuning (the receiver's own tuning script) needs ccs_replay. When it is absent (the firmware
+    // function it calls is not in the IAT), skip the free-tuning routes and fall through to the LTE-band
+    // channel so an in-band frequency still tunes with the built-in wtr4905 path.
+    bool free_ok = have_blob("ccs_replay");
     double mhz = hz / 1e6;
     for (int i = 0; i < NROUTES; i++) {
         if (mhz < ROUTES[i].lo_mhz || mhz >= ROUTES[i].hi_mhz)
             continue;
+        if (!ROUTES[i].band && !free_ok)
+            continue; // a free-tuning route but no ccs_replay: try the next route / fall to pick_channel
         if (ROUTES[i].band) {
             char m[8];
             snprintf(m, sizeof m, "B%d", ROUTES[i].band);
@@ -763,7 +856,8 @@ static bool        choose_route(double hz, u32* earfcn, double* lo, const FreeRa
         *R = 0;
         return true;
     }
-    if (g_nfam && (*R = pick_free(hz, lo))) {
+    // free tuning needs the ccs_replay program: without it the frequency cannot be tuned, say so now instead of at START
+    if (g_nfam && free_ok && (*R = pick_free(hz, lo))) {
         *earfcn = 0;
         return true;
     }
@@ -1190,8 +1284,9 @@ static const FreeRange* g_want_range = 0;
 // band whose gain tables apply to the chip's current state
 static int  g_cur_band               = 0;
 static bool g_ns_up                  = false; // test mode entered
-// DSP virtual address of the 3 MiB block (log + ring + stack); equals the physical address
-static u32  g_block                  = 0;
+// The copy program's block (log + ring + stack): a chunk of the worker thread's region at g_region_pa + g_ring_off,
+// by physical address (the region is identity mapped, so it is the DSP address too).
+static u64  g_block                  = 0;
 static bool g_bands_enabled          = false;
 // the last ns501 found a real cell (status 0): the test mode then refuses a new ns501 until it is stopped (ns504) and
 // started (ns500) again
@@ -1239,12 +1334,19 @@ static bool ns501(u32 earfcn)
 // clears) the tables of the bands in the mask.
 static bool enable_bands()
 {
+    // Band widening calls the firmware's table builder through nv_bands, which needs
+    // rflte_nv_set_card_defaults (IAT slot 2). Where that address is not known the program is not run:
+    // keep the factory bands (3, 7, 20) and do not treat it as a failure.
+    if (!have_blob("nv_bands")) {
+        logf_("nv_bands not available: keeping the firmware's factory bands");
+        return true;
+    }
     u64 mask = 0;
     for (int i = 0; i < NBANDS; i++)
         mask |= 1ull << (BANDS[i].num - 1);
     u64 st[2] = { mask, 0 };
-    u32 at    = g_block + 2048;
-    if (!mem_write(phys(at), st, sizeof st))
+    u32 at    = (u32)(g_block + 2048); // the DSP address of the mask (the block is identity mapped)
+    if (!mem_write(g_block + 2048, st, sizeof st))
         return false;
     u32 r = 0;
     if (!dsp_call("nv_bands", at, 0, 0, &r))
@@ -1298,7 +1400,6 @@ static void set_path_pins(bool high)
         logf_("receive path pins released");
     }
 }
-static void save_block();
 static bool ns_up()
 { // enters the test mode once, then builds the tables of the other bands once
     unsigned char r[1200];
@@ -1343,10 +1444,8 @@ static bool ns_up()
         detect_frontend(3);
         apply_frontend(3);
     }
-    if (!g_bands_enabled && g_block) {
-        if (enable_bands())
-            save_block();
-    } // then widen the band mask
+    if (!g_bands_enabled)
+        enable_bands(); // widen the band mask (needs the nv_bands program: a no-op without it)
     return true;
 }
 static bool ftm_up(u32 earfcn)
@@ -1374,20 +1473,36 @@ static bool ftm_up(u32 earfcn)
 // Free tuning: replay the receiver's tuning script with the PLL words of the wanted frequency.
 static bool ftm_up_free(const FreeRange* R, double lo_hz)
 {
+    // Free (off-grid) tuning uses ccs_replay, which needs rflm_ccs_send_common_rf_event (IAT slot 4).
+    // Where that address is not known the program is not run: only band/EARFCN tuning works. The
+    // built-in wtr4905 tuning path (ftm_up) keeps the stream running.
+    if (!have_blob("ccs_replay")) {
+        logf_("free tuning needs ccs_replay, which is not available on this firmware: use a band channel");
+        return false;
+    }
     if (!ns_up())
         return false;
     if (g_cur_free_hz == lo_hz && g_cur_range == R)
         return true;
+    // The receive path (the input port and the front end) follows the last band channel that the test mode entered; a tuning
+    // script retunes only the oscillator. Without nv_bands the script of another band than the current one therefore
+    // hears nothing (measured on the stock image: the same noise level as an empty band, 936 MHz after a band 3 channel;
+    // after a band 20 channel the 935.6 MHz GSM carrier shows). So enter a channel of the script's band first.
+    if (!have_blob("nv_bands") && g_cur_band != R->band) {
+        u32 e = R->band == 20 ? 6300 : (R->band == 3 ? DEFAULT_EARFCN : 0);
+        if (e && !ftm_up(e))
+            return false;
+    }
     if (!g_block)
         return false;
     static unsigned char img[EVT_BYTES];
-    u32                  va = g_block + EVT_OFF;
-    int                  n  = build_replay(R, lo_hz, img, va);
+    u32 va   = (u32)g_block + EVT_OFF; // the DSP address of the event image (the block is identity mapped)
+    int n    = build_replay(R, lo_hz, img, va);
     if (!n) {
         logf_("tuning script %s is not available", R->fam);
         return false;
     }
-    if (!mem_write(phys(va), img, EVT_BYTES))
+    if (!mem_write(g_block + EVT_OFF, img, EVT_BYTES))
         return false;
     double t0   = now_s();
     u32    mask = 0;
@@ -1406,7 +1521,10 @@ static bool ftm_up_free(const FreeRange* R, double lo_hz)
     g_cur_bw      = 0;
     snprintf(g_cur_port, sizeof g_cur_port, "%s", R->port);
     apply_frontend(R->band);
-    set_path_pins(false);
+    // The low-band receive path of this board needs the path pins high for 925 - 960 MHz (see set_path_pins). A channel of
+    // band 8 sets them, a tuning script does not: where the script tunes into that range the pins are driven here,
+    // everywhere else they are handed back.
+    set_path_pins(lo_hz >= 925e6 && lo_hz < 960e6);
     logf_("tuned to %.3f MHz with the %s script, %d/%d block registers (script %.0f ms, gain/filter %.0f ms)",
           lo_hz / 1e6,
           R->fam,
@@ -1448,6 +1566,8 @@ enum {
     CB_LATE            = 14,
     CB_SLIPS           = 16,
     CB_RATE_MUL        = 21,
+    CB_LAST_INC        = 22, // samples the writer wrote between the last two head snapshots (sdr/dsp/mcdma.c)
+    CB_LAST_EXPECTED   = 23, // samples the programmed rate predicts for that time
     CB_WORDS           = 128
 };
 static const u32 CB_MAGIC_CHS2 = 0x32534843u; // "CHS2"
@@ -1456,7 +1576,7 @@ static const u32 NB0_HEAD_REG = 0xEC3680D4u, NB1_HEAD_REG = 0xEC3690D4u; // writ
 static const u32 WRITER_RING_SAMPLES = 30720, WRITER_BLOCK_BYTES = 3200;
 static u32       log_word(int i)
 {
-    return rd32pa(phys(g_block) + 4 * i);
+    return rd32pa(g_block + 4 * i);
 }
 static void reap_server()
 {
@@ -1480,9 +1600,6 @@ static void stop_server()
     waitpid(g_server, 0, 0);
     g_server = 0;
 }
-// sandbox period: short while in use, long after 10 s without a stream
-static bool   g_fast       = false;
-static double g_idle_since = 0;
 // forget everything learnt about a modem that has been restarted
 static void reset_modem_state()
 {
@@ -1504,7 +1621,6 @@ static void reset_modem_state()
     g_applied_fs          = 0;
     g_cur_fs              = FS_DEFAULT;
     g_pins_driven         = false;
-    g_fast                = false;
     stop_server();
 }
 static bool detect_restart()
@@ -1520,55 +1636,18 @@ static bool detect_restart()
     }
     return restarted;
 }
-// The sandbox task wakes up once per period (1000 ms by default); a short period makes every DSP call take milliseconds
-// instead of a second. period_ms of the control block: the task takes it at its next wake-up (at most one old period
-// later)
-static void set_period(u32 ms)
-{
-    wr32pa(g_ctrl_pa + 4 * SB_PERIOD_MS, ms);
-    g_fast = ms < 1000;
-}
-// The modem heap is small and never freed, so the block is remembered across restarts of this service in /run (cleared
-// at reboot, like the modem). It is trusted only while the sandbox call counter has not gone back below the value saved
-// with it (it restarts from 0 with the modem).
-static const char* BLOCK_FILE = "/run/sdr/block";
-static void        save_block()
-{
-    Ctrl c;
-    if (!ctrl_get(&c))
-        return;
-    mkdir("/run/sdr", 0755);
-    FILE* f = fopen(BLOCK_FILE, "w");
-    if (!f)
-        return;
-    fprintf(f, "%u %u %d\n", g_block, c.w[SB_SEQ], g_bands_enabled ? 1 : 0);
-    fclose(f);
-}
-static void load_block()
-{
-    FILE* f = fopen(BLOCK_FILE, "r");
-    if (!f)
-        return;
-    unsigned b = 0, seq = 0;
-    int      bands = 0, n = fscanf(f, "%u %u %d", &b, &seq, &bands);
-    fclose(f);
-    Ctrl c;
-    if (n < 2 || !ctrl_get(&c))
-        return;
-    if (c.w[SB_SEQ] >= seq) {
-        g_block         = b;
-        g_bands_enabled = bands == 1;
-        logf_("reusing block %08x", g_block);
-    } else
-        logf_("saved block is stale (modem restarted)");
-}
+static int g_moving_ms = 1000; // how long a writer head may stay still before a start fails (sdrd --moving-ms)
+static const int START_ATTEMPTS = 3; // a START is tried this many times (see handle())
 static bool moving(u32 reg, const char* what)
 {
     u32 first = reg_read(reg);
-    for (int i = 0; i < 6; i++) {
+    for (int ms = 20; ms <= g_moving_ms + 19; ms += 20) {
         msleep(20);
-        if (reg_read(reg) != first)
+        if (reg_read(reg) != first) {
+            if (ms > 120)
+                logf_("%s writer head started moving after %d ms", what, ms);
             return true;
+        }
     }
     logf_("%s writer head is not moving", what);
     return false;
@@ -1596,7 +1675,7 @@ static const double RATE_MAX        = 14.8e6;
 static const double M_MIN = 0.6, M_MAX = 0.9999999;
 // clock divider, mux, ADC logic, decimator, resampler config, T2BYT1M1
 static const u32   FS_REGS[6] = { 0xEC181138u, 0xEC180068u, 0xEC360004u, 0xEC3640B4u, 0xEC364088u, 0xEC36408Cu };
-static const char* FS_FILE    = "/run/sdr/fs_orig";
+static const double M_NOMINAL = 0.875; // T2BYT1M1 that gives exactly 7.68 MS/s in mode A (no oscillator correction)
 struct RatePlan {
     int    mode;
     u32    m_reg;
@@ -1656,61 +1735,41 @@ static RatePlan plan_rate(double fs, double m0)
     best.t1      = (u32)t1;
     return best;
 }
-static void save_fs_orig()
-{
-    Ctrl c;
-    if (!ctrl_get(&c))
-        return;
-    mkdir("/run/sdr", 0755);
-    FILE* f = fopen(FS_FILE, "w");
-    if (!f)
-        return;
-    fprintf(f, "%u", c.w[SB_SEQ]);
-    for (int i = 0; i < 6; i++)
-        fprintf(f, " %u", g_fs_orig[i]);
-    fprintf(f, "\n");
-    fclose(f);
-}
-// the factory values survive a restart of this service (same validity rule as the memory block)
-static void load_fs_orig()
-{
-    if (g_fs_have)
-        return;
-    FILE* f = fopen(FS_FILE, "r");
-    if (!f)
-        return;
-    unsigned seq = 0, v[6];
-    int      n   = fscanf(f, "%u %u %u %u %u %u %u", &seq, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]);
-    fclose(f);
-    Ctrl c;
-    if (n != 7 || !ctrl_get(&c) || c.w[SB_SEQ] < seq)
-        return;
-    for (int i = 0; i < 6; i++)
-        g_fs_orig[i] = v[i];
-    g_fs_have = true;
-}
 // Programs the clock, decimator and resampler for g_want_fs; sets g_cur_fs to the rate actually reached. Needs an idle
-// sandbox.
+// executor.
+//
+// The chain is programmed from the mode's table, register by register, and a register that already holds the wanted
+// value is left alone. The state the firmware leaves the chain in depends on what it tuned last (measured on the stock
+// image: mode A after a band 8 channel; decimation 4 with m = 0.6 after a band 3 channel, where the stream ran at
+// 18 MS/s while this function believed 7.68), so nothing is assumed about it: the live registers decide at every
+// START, which also covers "band 8, then band 3".
+//
+// The registers are read once per modem boot, before this service programs anything, and kept in memory only. The
+// firmware's T2BYT1M1 is its correction of the oscillator error for a chain in mode A: only then is it used as m0 of
+// the plan. In any other state nothing can be derived from it, and the nominal clock is assumed (exactly 7.68 MS/s in
+// mode A): a few ppm, logged.
 static bool apply_rate()
 {
-    load_fs_orig();
     if (!g_fs_have) {
         for (int i = 0; i < 6; i++)
             g_fs_orig[i] = reg_read(FS_REGS[i]);
         g_fs_have = true;
-        save_fs_orig();
+    }
+    const RateMode& A         = RATE_MODES[0];
+    bool            factory_a = g_fs_orig[0] == A.misc && g_fs_orig[1] == A.mux && g_fs_orig[2] == A.logic &&
+                          g_fs_orig[3] == A.wb_dec;
+    if (!factory_a) {
+        logf_("sample-rate chain: the firmware's state is not mode A (%u %u %u %u %u %u), programming to the table and "
+              "assuming the nominal clock",
+              g_fs_orig[0], g_fs_orig[1], g_fs_orig[2], g_fs_orig[3], g_fs_orig[4], g_fs_orig[5]);
+        g_fs_orig[5] = (u32)std_round(M_NOMINAL * 4294967296.0);
     }
     double          m0      = g_fs_orig[5] / 4294967296.0;
     RatePlan        P       = plan_rate(g_want_fs, m0);
     const RateMode& M       = RATE_MODES[P.mode];
-    u32             want[6] = { M.misc, M.mux, M.logic, M.wb_dec, P.mode == 0 ? g_fs_orig[4] : (P.t1 << 14), P.m_reg };
-    // mode A = the factory state
-    if (P.mode == 0) {
-        want[0] = g_fs_orig[0];
-        want[1] = g_fs_orig[1];
-        want[2] = g_fs_orig[2];
-        want[3] = g_fs_orig[3];
-    }
+    u32             want[6] = { M.misc, M.mux, M.logic, M.wb_dec, P.t1 << 14, P.m_reg };
+    if (P.mode == 0 && factory_a)
+        want[4] = g_fs_orig[4]; // a chain that is in mode A already: keep its resampler configuration
     for (int i = 0; i < 6; i++) {
         if (i < 5 && reg_read(FS_REGS[i]) == want[i])
             continue;
@@ -1721,6 +1780,12 @@ static bool apply_rate()
     }
     if (!reg_write(0xEC364090u, 0x3u))
         return false; // resampler command: load the new factor
+    for (int i = 0; i < 5; i++) { // a register that did not take its value leaves the chain in another state
+        u32 r = reg_read(FS_REGS[i]);
+        if (r != want[i])
+            logf_("sample-rate register %d (%#x) holds %#x, wrote %#x: the chain is not in the planned state", i,
+                  FS_REGS[i], r, want[i]);
+    }
     g_cur_fs     = P.actual;
     g_applied_fs = g_want_fs;
     logf_("sample rate %.6f MS/s (mode %s%s)", P.actual / 1e6, M.name, P.clamped ? ", clamped" : "");
@@ -1780,10 +1845,8 @@ static bool ici_apply(bool wide)
     return true;
 }
 // ---------------- firmware management
-// The custom modem firmware is loaded on demand: a stream start finds out whether it runs and, if not, switches the
-// modem to it (and masks ModemManager, which the custom firmware does not tolerate). After a restart of the modem every
-// piece of state learnt before is dropped. The device node of the modem's diagnostic port is recreated at every restart
-// of the modem: its change time tells the restarts apart.
+// The device node of the modem's diagnostic port is recreated at every restart of the modem: its change time tells the
+// restarts apart (and ties hotpatch-apply's state file to one boot).
 static long long modem_generation()
 {
     struct stat st;
@@ -1795,67 +1858,134 @@ static long long g_gen_ok = 0; // generation at the last successful start (0: un
 // sender queue in MB: a client that falls behind loses records instead of getting everything late (4 MB = 0.1 s at 14.8
 // MS/s)
 static int g_queue_mb     = 4;
-// seconds without a stream after which the stock firmware and ModemManager come back (0: never)
-static int g_idle_stock   = 0;
-// read only: the task counter of the sandbox moves (one tick per period, 1 s by default)
-static bool sandbox_live()
+// read only: the thread's alive counter moves (it spins every ~4 ms; inside a DSP program it stands still, so this is
+// asked only when no stream runs)
+static bool thread_live()
 {
-    if (!g_counter_va)
+    if (!g_counter_pa)
         return false;
-    u32 first = rd32pa(phys(g_counter_va));
+    u32 first = rd32pa(g_counter_pa);
     for (int i = 0; i < 70; i++) {
         msleep(50);
-        if (rd32pa(phys(g_counter_va)) != first)
+        if (rd32pa(g_counter_pa) != first)
             return true;
     }
     return false;
 }
-static bool ensure_firmware()
+// A setting of the configuration file (a shell-style file: KEY=value lines, '#' comments), read afresh at every call.
+static bool conf_get(const char* key, char* out, size_t n)
 {
+    FILE* f = fopen(g_sdrd_conf, "r");
+    if (!f)
+        return false;
+    char   line[256];
+    size_t kl  = strlen(key);
+    bool   got = false;
+    while (fgets(line, sizeof line, f)) {
+        if (line[0] == '#' || strncmp(line, key, kl) || line[kl] != '=')
+            continue;
+        char* v = line + kl + 1;
+        char* e = strpbrk(v, " \t\r\n#\"'");
+        if (e)
+            *e = 0;
+        snprintf(out, n, "%.*s", (int)n - 1, v);
+        got = true;
+    }
+    fclose(f);
+    return got;
+}
+
+// The firmware this service works with, as named in its configuration (FIRMWARE=stock|custom, --firmware overrides):
+// "stock", "custom", or 0 when none is configured. "?" when the setting is not understood.
+static const char* fw_wanted()
+{
+    if (g_fw_option)
+        return g_fw_option;
+    static char want[16];
+    want[0] = 0;
+    if (!conf_get("FIRMWARE", want, sizeof want) || !want[0])
+        return 0;
+    if (strcmp(want, "stock") && strcmp(want, "custom")) {
+        logf_("FIRMWARE in %s is \"%s\": stock or custom", g_sdrd_conf, want);
+        return "?";
+    }
+    return want;
+}
+
+// Which firmware the modem was started from, as qcom-sdr-switch-fw reports it ("stock" or "custom": the image files
+// the modem's loader holds). False when the script is not there or does not say.
+static bool fw_running(char* out, size_t n)
+{
+    if (access(g_fw_switch, X_OK))
+        return false;
+    char cmd[512];
+    snprintf(cmd, sizeof cmd, "%s running 2>/dev/null", g_fw_switch);
+    FILE* p = popen(cmd, "r");
+    if (!p)
+        return false;
+    bool ok = fgets(out, (int)n, p) != 0;
+    pclose(p);
+    if (!ok)
+        return false;
+    char* e = strpbrk(out, " \t\r\n");
+    if (e)
+        *e = 0;
+    return !strcmp(out, "stock") || !strcmp(out, "custom");
+}
+
+// Brings the modem to the configured firmware and the worker thread up. The thread is started out of band by
+// hotpatch-apply (../hotpatch): it restarts the modem when the FTM hook has to be set again, then writes
+// g_thread_state. After a restart of the modem every piece of state learnt before is dropped (the diag device's change
+// time tells the restarts apart).
+static bool ensure_thread()
+{
+    // the firmware first, at every START (the setting may have changed since): switched only when another one runs -
+    // the modem is restarted with the wanted image; nothing on flash changes, and the hotpatch of that firmware must
+    // be installed for the thread
+    bool switched = false;
+    const char* want = fw_wanted();
+    char running[16];
+    if (want && !strcmp(want, "?"))
+        return false;
+    if (want && fw_running(running, sizeof running) && strcmp(running, want)) {
+        logf_("the modem runs the %s firmware, this service works with %s: switching (the modem is restarted)", running,
+              want);
+        if (!strcmp(want, "custom") && system("systemctl mask --runtime --now ModemManager"))
+            logf_("could not stop ModemManager"); // its start-up commands crash the custom firmware in test mode
+        char cmd[512];
+        snprintf(cmd, sizeof cmd, "%s %s", g_fw_switch, want);
+        int rc = system(cmd);
+        reset_modem_state();
+        if (rc) {
+            logf_("switching the modem to the %s firmware failed (see the log of %s)", want, g_fw_switch);
+            return false;
+        }
+        switched = true;
+    }
     long long gen = modem_generation();
     // nothing happened to the modem since the last start
-    if (gen && gen == g_gen_ok && sandbox_init())
+    if (gen && gen == g_gen_ok && thread_init())
         return true;
-    if (!check_fw_fingerprint())
-        return false;
-    bool live = sandbox_init() && sandbox_live();
-    if (!live) {
-        logf_("the custom firmware is not running: switching the modem to it");
-        if (system("systemctl mask --runtime --now ModemManager"))
-            logf_("could not stop ModemManager");
-        if (system("qcom-sdr-switch-fw custom")) {
-            logf_("the modem does not start (is it offline? reboot the phone)");
-            return false;
-        }
-        double end = now_s() + 45;
-        while (now_s() < end && !live) {
-            msleep(500);
-            live = sandbox_init() && sandbox_live();
-        }
-        if (!live) {
-            logf_("the sandbox task does not answer after the switch");
-            return false;
-        }
-        gen = modem_generation();
-    }
     if (gen != g_gen_ok) {
         if (g_gen_ok)
             logf_("the modem was restarted: dropping the old state");
         reset_modem_state();
     }
-    g_gen_ok = gen;
+    if (!(thread_init() && thread_live())) {
+        // not running: first start of this boot, or the modem was restarted out of band. hotpatch-apply starts it
+        // (--keep-service: it must not stop this service). The modem may be restarted by it: drop the old state.
+        char cmd[512];
+        snprintf(cmd, sizeof cmd, "%s --keep-service%s", g_hotpatch_apply, switched ? " --no-restart" : "");
+        logf_("the worker thread is not running: starting it (%s)", cmd);
+        int rc = system(cmd);
+        reset_modem_state();
+        if (rc || !(thread_init() && thread_live())) {
+            logf_("the worker thread could not be started (see the log of %s)", g_hotpatch_apply);
+            return false;
+        }
+    }
+    g_gen_ok = modem_generation();
     return true;
-}
-static void return_to_stock()
-{
-    logf_("no stream for %d s: back to the stock firmware and ModemManager", g_idle_stock);
-    if (system("qcom-sdr-switch-fw stock"))
-        logf_("switch to the stock firmware failed");
-    system("systemctl unmask --runtime ModemManager");
-    system("systemctl start ModemManager");
-    reset_modem_state();
-    g_gen_ok     = 0;
-    g_idle_since = 0;
 }
 // Starts the sample sender: it waits for one client on the shared listening socket, so a client that connected earlier
 // is served at once.
@@ -1863,8 +1993,8 @@ static bool spawn_server()
 {
     char a1[32], a2[32], a3[32], a4[32], a5[32];
     snprintf(a1, sizeof a1, "%d", g_data_ls);
-    snprintf(a2, sizeof a2, "0x%x", g_block);
-    snprintf(a3, sizeof a3, "0x%x", g_block + LOG_BYTES);
+    snprintf(a2, sizeof a2, "0x%llx", (unsigned long long)g_block);
+    snprintf(a3, sizeof a3, "0x%llx", (unsigned long long)(g_block + LOG_BYTES));
     snprintf(a4, sizeof a4, "%u", REC_BYTES);
     snprintf(a5, sizeof a5, "%d", g_queue_mb);
     pid_t p = fork();
@@ -1889,6 +2019,59 @@ static bool spawn_server()
     g_server = p;
     return true;
 }
+// The rate the receiver really delivers, from the copy program's own counters: the writer's head advanced
+// CB_LAST_INC samples in a time for which the programmed rate predicts CB_LAST_EXPECTED. The ratio times the programmed
+// rate is the measured rate, whatever the chain registers actually did: a chain that ignored its programming shows
+// in the log.
+static void log_measured_rate()
+{
+    double ratio = 0;
+    int    n     = 0;
+    u32    last  = 0;
+    for (int i = 0; i < 400 && n < 20; i++) { // up to 2 s, 20 head snapshots
+        u32 inc = log_word(CB_LAST_INC), expect = log_word(CB_LAST_EXPECTED);
+        msleep(5);
+        if (inc != last && inc > 1000 && expect > 1000) {
+            ratio += (double)inc / expect;
+            n++;
+            last = inc;
+        }
+    }
+    if (n < 5)
+        return; // the head barely moves: nothing to measure
+    logf_("measured sample rate %.3f MS/s (programmed %.3f)", g_cur_fs * ratio / n / 1e6, g_cur_fs / 1e6);
+}
+// Leaves the test mode and lets the modem work normally again (online: it searches for a network, ModemManager gets it
+// back). The order matters: the copy program stops first, the receive path pins go back to the firmware, then the LTE
+// non-signalling test is stopped (ns504 - it holds the receive chain; leaving the mode with it running ended in an
+// assertion of the WCDMA layer-1 transceiver manager, "WL1_TRM: Failed to get primary", 45 s later), then the
+// mode change to online (diag 0x29, mode 4: the counterpart of the mode 3 that ns_up sends; the firmware maps it to
+// SYS_OPRT_MODE_ONLINE), and only then ModemManager. The next START enters the test mode again from scratch; the
+// worker thread is untouched (the modem is not restarted). False (and the state of the test mode is kept as it was)
+// when the modem did not take the mode change.
+static void stop_stream();
+static bool go_online()
+{
+    if (!g_ns_up)
+        return true; // this service has not entered the test mode since the modem started: nothing to leave
+    unsigned char r[1200], z[10] = {};
+    stop_stream();
+    set_path_pins(false);
+    if (!ftm_ns(NS_STOP, z, 0, 8, NS_OK, NS_ALREADY_DONE, r, 0))
+        logf_("the test did not stop cleanly (ns504): going on");
+    const unsigned char online[3] = { 0x29, 0x04, 0x00 };
+    int                 l         = diag_request(online, 3, 6, r);
+    if (l < 3 || r[0] != 0x29 || r[1] != 0x04) {
+        logf_("the modem did not take the mode change to online (reply of %d bytes)", l);
+        return false;
+    }
+    reset_modem_state(); // everything learnt about the test mode: the next START enters it again
+    if (system("systemctl unmask --runtime ModemManager") || system("systemctl start ModemManager"))
+        logf_("could not start ModemManager");
+    g_idle_since = 0;
+    logf_("the test mode is left: the modem is online (ModemManager started)");
+    return true;
+}
 static bool start_stream()
 {
     double           t0      = now_s();
@@ -1896,10 +2079,19 @@ static bool start_stream()
     double           free_hz = g_want_free_hz;
     const FreeRange* range   = g_want_range;
     detect_restart();
-    if (!g_block)
-        load_block();
-    if (g_block && !g_running && log_word(CB_MAGIC) == CB_MAGIC_CHS2 && log_word(CB_STATUS) == CB_RUNNING) {
-        g_running = true;
+    if (!g_block) {
+        // The block is a fixed chunk of the thread's own mapping (hotpatch/entry.c: one qurt_mapping_create call
+        // covers the control block and this ring; a second call always fails on this firmware). region_pa and
+        // ring_off come from the state file. Nothing to allocate: after a modem restart the same chunk serves again.
+        if (!g_region_pa || !g_ring_off) {
+            logf_("no ring_off in %s: redeploy with hotpatch-apply", g_thread_state);
+            return false;
+        }
+        g_block = (g_region_pa + g_ring_off + 31) & ~(u64)31; // the copy program needs a 32-byte aligned ring
+        logf_("ring block %#llx (inside the worker thread's mapping)", (unsigned long long)g_block);
+    }
+    if (!g_running && log_word(CB_MAGIC) == CB_MAGIC_CHS2 && log_word(CB_STATUS) == CB_RUNNING) {
+        g_running = true; // a copy program of a previous run of this service: it runs until it is stopped
         logf_("copy program from a previous run found");
     }
     if (g_running && log_word(CB_STATUS) == CB_RUNNING && g_want_fs == g_applied_fs &&
@@ -1910,22 +2102,10 @@ static bool start_stream()
     }
     if (g_running) {
         u32 one = 1;
-        mem_write(phys(g_block) + 4 * CB_STOP, &one, 4);
+        mem_write(g_block + 4 * CB_STOP, &one, 4);
         wait_done(5.0);
         g_running = false;
     }
-    if (!g_fast)
-        set_period(5);
-    if (!g_block) {
-        u32 r = 0;
-        if (!dsp_call("mem_alloc", BLOCK_BYTES, 0, 0, &r) || !r) {
-            logf_("modem heap allocation failed (restart the modem)");
-            return false;
-        }
-        g_block = (r + 31) & ~31u;
-        logf_("block %08x", g_block);
-    }
-    g_block = (g_block + 31) & ~31u; // the copy program needs a 32-byte aligned ring
     if (!(free_hz > 0 ? ftm_up_free(range, free_hz) : ftm_up(earfcn)))
         return false;
     logf_("test mode ready after %.2f s", now_s() - t0);
@@ -1936,18 +2116,18 @@ static bool start_stream()
     {
         u32 h[CB_WORDS]       = {};
         h[CB_MAGIC]           = CB_MAGIC_CHS2;
-        h[CB_OUT_RING]        = g_block + LOG_BYTES;
+        h[CB_OUT_RING]        = (u32)(g_block + LOG_BYTES);
         h[CB_OUT_RECORDS]     = RING_RECS;
         h[CB_RECORDS_TO_COPY] = 0x7fffffffu; // run until stopped
         h[CB_HEAD_REG]        = NB0_HEAD_REG;
         h[CB_RING_SAMPLES]    = WRITER_RING_SAMPLES;
         h[CB_BLOCK_BYTES]     = WRITER_BLOCK_BYTES;
         h[CB_RATE_MUL]        = (u32)(g_cur_fs / 19.2e6 * (1 << 30) + 0.5); // Fs / 19.2 MHz in Q30
-        if (!mem_write(phys(g_block), h, sizeof h))
+        if (!mem_write(g_block, h, sizeof h))
             return false;
         u32 zero = 0;
-        mem_write(phys(g_block) + 4 * CB_STOP, &zero, 4);
-        if (!dsp_call("mcdma", g_block, 0, 0, 0, true))
+        mem_write(g_block + 4 * CB_STOP, &zero, 4);
+        if (!dsp_call("mcdma", (u32)g_block, BLOCK_BYTES, 0, 0, true)) // arg b = block size (mcdma puts its stack at the end)
             return false;
         for (int i = 0; i < 100 && log_word(CB_STATUS) != CB_RUNNING; i++)
             msleep(20);
@@ -1956,7 +2136,7 @@ static bool start_stream()
             return false;
         }
         g_running = true;
-        save_block();
+        log_measured_rate();
     }
 serve:
     logf_("copy program running after %.2f s", now_s() - t0);
@@ -1970,11 +2150,10 @@ static void stop_stream()
     stop_server();
     if (g_running) {
         u32 one = 1;
-        mem_write(phys(g_block) + 4 * CB_STOP, &one, 4);
+        mem_write(g_block + 4 * CB_STOP, &one, 4);
         wait_done(5.0);
         g_running = false;
     }
-    // the sandbox keeps its short period for a while: the next start is then immediate
     g_idle_since = now_s();
 }
 
@@ -2009,7 +2188,7 @@ static void handle(int fd, char* line)
         if (fs <= 0)
             reply(fd, "ERR usage: RATE <Hz>");
         else {
-            RatePlan P = plan_rate(fs, g_fs_have ? g_fs_orig[5] / 4294967296.0 : 0xDFFF4720u / 4294967296.0);
+            RatePlan P = plan_rate(fs, g_fs_have ? g_fs_orig[5] / 4294967296.0 : M_NOMINAL); // see apply_rate
             g_want_fs  = P.actual;
             reply(fd, "OK rate=%.0f mode=%s clamped=%d", P.actual, RATE_MODES[P.mode].name, P.clamped ? 1 : 0);
         }
@@ -2017,13 +2196,14 @@ static void handle(int fd, char* line)
         char b[512];
         int  n = snprintf(b, sizeof b, "OK");
         for (int i = 0; i < NBANDS; i++)
-            n += snprintf(b + n,
-                          sizeof b - n,
-                          " %d:%.1f-%.1f",
-                          BANDS[i].num,
-                          BANDS[i].dl_low_mhz,
-                          earfcn_to_hz(&BANDS[i], (u32)BANDS[i].e_hi) / 1e6);
-        for (int i = 0; g_nfam && i < NFREE; i++)
+            if (band_ok(BANDS[i].num))
+                n += snprintf(b + n,
+                              sizeof b - n,
+                              " %d:%.1f-%.1f",
+                              BANDS[i].num,
+                              BANDS[i].dl_low_mhz,
+                              earfcn_to_hz(&BANDS[i], (u32)BANDS[i].e_hi) / 1e6);
+        for (int i = 0; g_nfam && have_blob("ccs_replay") && i < NFREE; i++)
             n += snprintf(b + n, sizeof b - n, " 0:%.1f-%.1f", FREE[i].lo_mhz, FREE[i].hi_mhz);
         reply(fd, "%s", b);
     } else if (!strcmp(line, "TUNE")) {
@@ -2079,9 +2259,24 @@ static void handle(int fd, char* line)
                 reply(fd, "OK bw=%s", BW_NAME[g_want_bw]);
         }
     } else if (!strcmp(line, "START")) {
-        if (!ensure_firmware())
-            reply(fd, "ERR custom firmware is not running and could not be loaded (see the service log)");
-        else if (start_stream()) {
+        bool started = false;
+        bool thread_ok = ensure_thread();
+        // After a retune the receiver's writers sometimes do not start (or start seconds late): a new test-mode
+        // acquisition starts them. Do that here, so that the client does not have to repeat the START.
+        for (int attempt = 0; thread_ok && attempt < START_ATTEMPTS && !started; attempt++) {
+            if (attempt) {
+                logf_("start failed: trying again (%d of %d) with a new tuning step", attempt + 1, START_ATTEMPTS);
+                stop_stream();
+                g_ftm_earfcn  = 0;
+                g_cur_free_hz = 0;
+                g_cur_range   = 0;
+                g_ns_acquired = true; // leave the test mode's current state: stop it and start it again
+            }
+            started = start_stream();
+        }
+        if (!thread_ok)
+            reply(fd, "ERR the worker thread is not running and could not be started (see the service log)");
+        else if (started) {
             const Band* b = band_of_earfcn(g_ftm_earfcn);
             reply(fd,
                   "OK started fc=%.0f port=%d band=%d rate=%.0f",
@@ -2094,6 +2289,12 @@ static void handle(int fd, char* line)
     } else if (!strcmp(line, "STOP")) {
         stop_stream();
         reply(fd, "OK stopped");
+    } else if (!strcmp(line, "ONLINE")) {
+        // leave the test mode: the modem works normally again (see go_online); the next START enters it again
+        if (go_online())
+            reply(fd, "OK online");
+        else
+            reply(fd, "ERR the modem did not leave the test mode (see the service log)");
     } else if (!strcmp(line, "STATUS")) {
         reap_server();
         bool        ok = g_block && g_running;
@@ -2148,6 +2349,8 @@ int main(int argc, char** argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--blobs") && i + 1 < argc)
             g_blobs_path = argv[++i];
+        else if (!strcmp(argv[i], "--moving-ms") && i + 1 < argc)
+            g_moving_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--luts") && i + 1 < argc)
             g_luts_path = argv[++i];
         else if (!strcmp(argv[i], "--tune") && i + 1 < argc)
@@ -2158,19 +2361,38 @@ int main(int argc, char** argv)
             g_ctl_port = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--queue-mb") && i + 1 < argc)
             g_queue_mb = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--idle-stock") && i + 1 < argc)
-            g_idle_stock = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--thread-state") && i + 1 < argc)
+            g_thread_state = argv[++i];
+        else if (!strcmp(argv[i], "--oem-state") && i + 1 < argc)
+            g_thread_state = argv[++i]; // the former name of --thread-state
+        else if (!strcmp(argv[i], "--hotpatch-apply") && i + 1 < argc)
+            g_hotpatch_apply = argv[++i];
+        else if (!strcmp(argv[i], "--firmware") && i + 1 < argc) {
+            // stock | custom: the firmware to work with, instead of FIRMWARE in the configuration file
+            g_fw_option = argv[++i];
+            if (strcmp(g_fw_option, "stock") && strcmp(g_fw_option, "custom")) {
+                fprintf(stderr, "--firmware: stock or custom, not %s\n", g_fw_option);
+                return 2;
+            }
+        } else if (!strcmp(argv[i], "--config") && i + 1 < argc)
+            g_sdrd_conf = argv[++i];
+        else if (!strcmp(argv[i], "--idle-online") && i + 1 < argc)
+            g_idle_online = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--oem")) {
+            // accepted and ignored: the former switch for the stock firmware, which is no special case
+        }
         else if (!strcmp(argv[i], "--sample-port") && i + 1 < argc)
             g_data_port = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--fw-dir") && i + 1 < argc)
-            g_fw_dir = argv[++i];
         else {
             fprintf(stderr,
-                    "usage: sdrd [--blobs FILE] [--luts FILE] [--sample-server FILE] [--control-port N] [--sample-port "
-                    "N] [--idle-stock SECONDS] [--queue-mb N] [--fw-dir DIR]\n");
+                    "usage: sdrd [--blobs FILE] [--moving-ms N] [--luts FILE] [--tune FILE] [--sample-server FILE] "
+                    "[--control-port N] [--sample-port N] [--queue-mb N] [--thread-state FILE] [--hotpatch-apply PATH] "
+                    "[--config FILE] [--firmware stock|custom] [--idle-online SECONDS]\n");
             return 2;
         }
     }
+    logf_("DSP programs on the hotpatch worker thread (%s); block %u B, %u records; firmware: %s", g_thread_state,
+          BLOCK_BYTES, RING_RECS, g_fw_option ? g_fw_option : g_sdrd_conf);
     signal(SIGPIPE, SIG_IGN);
     // no SA_RESTART: accept() returns
     {
@@ -2209,16 +2431,24 @@ int main(int argc, char** argv)
         struct pollfd pf = { ls, POLLIN, 0 };
         if (poll(&pf, 1, 1000) <= 0) {
             pthread_mutex_lock(&g_lock);
-            if (g_idle_stock > 0 && !g_running && g_gen_ok && g_idle_since > 0 && now_s() - g_idle_since > g_idle_stock)
-                return_to_stock();
+            if (g_ns_up && !g_running && g_idle_since > 0) {
+                int n = g_idle_online;
+                if (n < 0) {
+                    char v[16] = "";
+                    n          = conf_get("IDLE_ONLINE", v, sizeof v) ? atoi(v) : 0;
+                }
+                if (n > 0 && now_s() - g_idle_since > n) {
+                    logf_("no stream for %d s: leaving the test mode", n);
+                    if (!go_online())
+                        g_idle_since = now_s(); // try again after another period
+                }
+            }
             reap_server();
             // The sender ends when its client leaves. While the copy program runs, a new one takes over, so a client
             // that reconnects (or sat in the listen queue while no sender existed) is served instead of waiting
             // forever.
             if (g_running && g_server == 0 && g_block && log_word(CB_STATUS) == CB_RUNNING)
                 spawn_server();
-            if (g_fast && !g_running && g_idle_since > 0 && now_s() - g_idle_since > 10.0 && sandbox_init())
-                set_period(1000);
             pthread_mutex_unlock(&g_lock);
             continue;
         }
@@ -2233,11 +2463,19 @@ int main(int argc, char** argv)
         if (pthread_create(&t, &at, client_thread, (void*)(intptr_t)c))
             close(c);
     }
-    // leave the DSP idle when the service is stopped
+    // leave the DSP idle when the service is stopped - and, when the leaving of the test mode is on (IDLE_ONLINE), the
+    // modem in its normal mode: a service that is stopped or restarted should not leave the phone without a network
     pthread_mutex_lock(&g_lock);
     stop_stream();
-    if (g_fast && sandbox_init())
-        set_period(1000);
+    {
+        int n = g_idle_online;
+        if (n < 0) {
+            char v[16] = "";
+            n          = conf_get("IDLE_ONLINE", v, sizeof v) ? atoi(v) : 0;
+        }
+        if (n > 0 && g_ns_up)
+            go_online();
+    }
     pthread_mutex_unlock(&g_lock);
     return 0;
 }

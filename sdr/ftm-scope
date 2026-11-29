@@ -1,0 +1,39 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-3.0-only
+# ftm-scope (as the user) - HaxaScope with DSP programs executed by the
+# hotpatch worker thread instead of the rf_sandbox task. Usage: ftm-scope
+# [rtsa_phosphor options]. Equivalent to haxa-scope-launch but routes all DSP
+# programs through the hotpatch thread started by an FTM command, without any
+# permanent firmware modification.
+#
+# Requires: hotpatch-apply and sdr-sdrd in /usr/local/bin, sudoers rule for
+# the user to run hotpatch-apply and systemctl start sdr-sdrd without a password.
+#
+# The stream is warmed up here before rtsa connects: the first START after a
+# re-tune can fail on the receiver's 120 ms NB0/NB1 moving-check; a retry in
+# this script makes rtsa's own connect instantaneous.
+FTM_FREQ=${FTM_FREQ:-942900000}   # tune frequency for warm-up (Hz)
+FTM_RATE=${FTM_RATE:-14400000}    # sample rate for warm-up (Hz)
+
+if ! sudo -n /usr/local/bin/hotpatch-apply; then
+    echo "ftm-scope: hotpatch-apply failed" >&2
+    exit 1
+fi
+sudo -n /usr/bin/systemctl start sdr-sdrd 2>/dev/null
+sleep 1
+
+# warm up the stream so rtsa's first START lands on a running receiver
+i=0
+while [ $i -lt 5 ]; do
+    rsp=$(printf 'RATE %s\nTUNE %s\nSTART\n' "$FTM_RATE" "$FTM_FREQ" \
+          | timeout 8 nc 127.0.0.1 5701 2>/dev/null | tail -1)
+    case "$rsp" in "OK started"*) break ;; esac
+    echo "ftm-scope: stream warming up ($rsp), retry $i"
+    i=$((i + 1)); sleep 1.5
+done
+
+if systemctl is-active --quiet doomrun; then
+    sudo -n /usr/local/bin/doom stop
+fi
+exec /home/user/rtsa/bin/rtsa-phone.sh "$@"

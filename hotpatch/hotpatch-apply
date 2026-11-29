@@ -1,0 +1,670 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-3.0-only
+"""hotpatch-apply - start the hotpatch worker thread on the modem's DSP, and record where to find it.
+
+Writes the hotpatch modules into the modem's memory, starts the thread, verifies that it answers, and
+writes the state file sdrd reads (/run/sdr/hotpatch_thread). Everything (deploy, launch, verify,
+alive-check) is handled here in one place.
+
+Usage (as root on the phone):
+  hotpatch-apply [--dir DIR] [--via-sandbox] [--keep-service]   apply and verify; no-op if the thread runs
+  hotpatch-apply --check                                        just check; exit 0 if running, 1 if not
+  hotpatch-apply --dry-run                                      say what would be done; write nothing
+
+  --keep-service   do not stop sdr-sdrd for the modem restart (for the service's own ExecStartPre)
+  --no-restart     do not restart the modem before deploying (only for a caller that has just restarted it itself:
+                   the handler body must not have been executed in this boot - stale I-cache)
+  --via-sandbox    start the thread from the rf_sandbox task instead of the FTM hook (see below)
+
+DIR is the directory with ftm_thread.json and the .bin files. Without it, the manifest is found by
+looking at the firmware in memory: every /usr/lib/hotpatch/*/ftm_thread.json (one directory per
+firmware) is checked, and the one whose addresses hold either its snapshot of the original code or
+its own modules is used. Next to this script works too (flat layout, one firmware).
+
+Nothing is written to flash: a modem restart without hotpatch-apply restores the original image, and
+hotpatch-apply restarts the modem before the FTM launch anyway (the handler body it replaces must not
+have been executed in the current boot: stale I-cache). The thread's memory (control block, DMA ring)
+is a region the kernel does not use: reserved in the device tree (pmos), published to the DSP through
+an IMEM mailbox; the thread maps it itself (entry.c).
+
+Two launchers, one thread (hotpatch/entry.c):
+  FTM (default)         restart the modem, replace the body of FTM command 165 with the stub, send the
+                        command through the diag port; the stub creates the thread.
+  --via-sandbox         only on a firmware with the rf_sandbox task (firmware/patches/0007), for
+                        development: no restart. The trampoline is loaded into the sandbox's scratch
+                        area and run with the sandbox's CALL_FN command; it creates the thread. Only
+                        the dead-code cave is written to.
+"""
+
+import argparse, glob, json, os, resource, struct, subprocess, sys, time
+
+ENTER_TEST_MODE = bytes.fromhex("290300")
+FTM_CMD_165     = bytes.fromhex("4b0b1400a5000000")
+MODEM_STATE     = "/sys/class/remoteproc/remoteproc0/state"
+QCDM_DEV        = "/dev/wwan0qcdm0"   # the modem recreates this on boot; its ctime tells restarts apart
+INSTALL_ROOT    = "/usr/lib/hotpatch"  # one sub-directory per firmware, each with ftm_thread.json
+
+# the thread's region layout (entry.c) and the ctrl-block protocol (rf_sandbox_task.h, sdrd.cpp)
+CTRL_OFF, COUNTER_OFF = 0x20, 0x50   # ctrl block and alive counter, inside the mapped region
+CTRL_MAGIC   = 0x58424452   # 'RDBX'
+CMD_CALL_FN  = 29
+STATUS_IDLE, STATUS_DONE = 0, 1
+
+# the rf_sandbox task's IMEM table (firmware/patches/0007), read by --via-sandbox only
+SBFR_TABLE, SBFR_MAGIC = 0x08600F00, 0x52464253   # 'SBFR'
+
+
+def _child_quiet():
+    """In a fork child that is about to touch possibly-faulting /dev/mem: drop the core-dump limit
+    (a SIGBUS on a hole must not litter core files) and detach the inherited stdio buffers so the
+    parent's buffered output is not duplicated if the child dies on a signal."""
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except Exception:
+        pass
+    try:
+        os.close(1)
+        os.close(2)
+    except OSError:
+        pass
+
+
+def read_mem(pa, n):
+    """n bytes from /dev/mem, or None on a fault. Reads 4 bytes at a time: a single multi-word pread
+    on this /dev/mem can return short (the mapping serves reads a word at a time in the carve-out).
+    Fork-isolated against a SIGBUS (the carve-out has holes)."""
+    rfd, wfd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(rfd)
+        _child_quiet()
+        out = b""
+        try:
+            fd = os.open("/dev/mem", os.O_RDONLY | os.O_SYNC)
+            for off in range(0, n, 4):
+                out += os.pread(fd, 4, pa + off)
+            os.close(fd)
+        except Exception:
+            out = b""
+        try:
+            os.write(wfd, out)
+        except OSError:
+            pass
+        os._exit(0)
+    os.close(wfd)
+    data = b""
+    while len(data) < n:
+        c = os.read(rfd, n - len(data))
+        if not c:
+            break
+        data += c
+    os.close(rfd)
+    os.waitpid(pid, 0)
+    return data if len(data) == n else None
+
+
+def modem_base_pa():
+    for p in glob.glob("/sys/firmware/devicetree/base/reserved-memory/mpss@*"):
+        with open(p + "/reg", "rb") as f:
+            return struct.unpack(">Q", f.read(8))[0]
+    sys.exit("no mpss reserved-memory in device tree")
+
+
+def phys(va, base):
+    return va - 0xC0000000 + base if va >= 0xC0000000 else va
+
+
+def crc16_x25(data):
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x8408 if crc & 1 else crc >> 1
+    return crc ^ 0xFFFF
+
+
+def hdlc_frame(payload):
+    return payload + struct.pack("<H", crc16_x25(payload)) + b"\x7e"
+
+
+# ---- modem state ------------------------------------------------------------
+
+def modem_state():
+    try:
+        return open(MODEM_STATE).read().strip()
+    except OSError:
+        return "offline"
+
+
+def _qcdm_gen():
+    try:
+        return os.stat(QCDM_DEV).st_ctime_ns
+    except OSError:
+        return 0
+
+
+def modem_generation():
+    """A value that changes every modem restart: the ctime of the diag device the modem recreates
+    on boot. Ties the state file to one boot so a stale file (old thread, or a restarted modem) is
+    rejected. 0 if the device is absent."""
+    try:
+        return os.stat(QCDM_DEV).st_ctime_ns
+    except OSError:
+        return 0
+
+
+def set_state(word, timeout):
+    """Write 'stop' or 'start' to the remoteproc's state file under a timeout. The kernel's stop or
+    start can block FOREVER when its remoteproc control is wedged - a kernel oops in the crash
+    recovery leaves the remoteproc's lock held ("Internal error: Oops" with rproc_ in its trace,
+    2026-11-30) - and a caller hanging on it is worse than one that gives up with a reason."""
+    r = subprocess.run(["timeout", str(timeout), "sh", "-c", "echo %s > %s" % (word, MODEM_STATE)],
+                       capture_output=True)
+    return r.returncode == 0
+
+
+def modem_restart(keep_service=False):
+    """Stop and start the modem remoteproc, and VERIFY it really restarted. A plain write to the
+    state file can be silently ignored on this phone (returns 0, nothing happens, dmesg empty,
+    the qcdm device ctime unchanged) after many restarts; applying onto a modem that never
+    restarted wrote our code onto a stale, running image. We now insist on evidence: the state
+    must leave 'running' during the stop, AND the qcdm device ctime must change. Otherwise we
+    raise, so the caller stops instead of deploying blindly."""
+    if not keep_service:
+        subprocess.run(["systemctl", "stop", "sdr-sdrd"], capture_output=True)
+    # q6voiced (q6voice call-audio routing) keeps the modem Q6 busy and makes a remoteproc 'stop'
+    # a no-op - that was the "stop is silently ignored" failure. Stop it for the restart and bring
+    # it back afterwards; remember whether it was active so we only restore what we stopped.
+    q6_was = (subprocess.run(["systemctl", "is-active", "--quiet", "q6voiced"]).returncode == 0)
+    if q6_was:
+        subprocess.run(["systemctl", "stop", "q6voiced"], capture_output=True)
+        time.sleep(1)
+    gen0 = _qcdm_gen()
+    s = modem_state()
+    left_running = (s != "running")
+    if s == "running":
+        if not set_state("stop", 40):
+            raise RuntimeError("the modem's stop did not complete within 40 s: the remoteproc control is wedged (a "
+                               "kernel oops in its crash recovery? check dmesg for 'Internal error: Oops' with rproc_ "
+                               "in the trace) - reboot the phone; nothing was written.")
+        for _ in range(20):
+            time.sleep(1)
+            s = modem_state()
+            if s in ("offline", "stopped", "crashed"):
+                left_running = True
+                break
+        if not left_running:
+            if q6_was:
+                subprocess.run(["systemctl", "start", "q6voiced"], capture_output=True)
+            raise RuntimeError(
+                "modem did not stop (state stuck at 'running') even with q6voiced stopped: the "
+                "remoteproc stop was ignored. Something else is holding the modem (rmtfs / an open "
+                "diag port) or the remoteproc is wedged - reboot the phone; do not retry blindly.")
+    # start and wait for running; the modem needs a moment longer after that before the FTM
+    # dispatch is ready.
+    if not set_state("start", 45):
+        raise RuntimeError("the modem's start did not complete within 45 s: the remoteproc control is wedged - "
+                           "reboot the phone; nothing was written.")
+    running = False
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        time.sleep(0.5)
+        if modem_state() == "running":
+            time.sleep(3)
+            running = True
+            break
+    # bring q6voiced back now that the modem is up again (restore only what we stopped)
+    if q6_was:
+        subprocess.run(["systemctl", "start", "q6voiced"], capture_output=True)
+    if not running:
+        raise RuntimeError("modem did not come back to 'running' within 30 s after start")
+    # cross-check: the diag device must have been recreated (its ctime changes on a real restart).
+    # Give it a moment; some boots recreate it a little after 'running'.
+    for _ in range(20):
+        if _qcdm_gen() != gen0:
+            return
+        time.sleep(0.5)
+    raise RuntimeError(
+        "modem reports 'running' but %s ctime did not change: the restart did not take effect "
+        "(stale image still running). Reboot the phone; do not deploy onto it." % QCDM_DEV)
+
+
+# ---- manifests ----------------------------------------------------------------
+
+def manifest_dirs(hint):
+    """Candidate directories, each holding ftm_thread.json: --dir, else the one per firmware under
+    INSTALL_ROOT, else next to this script (flat or in sub-directories)."""
+    if hint:
+        return [hint]
+    here = os.path.dirname(os.path.realpath(__file__))
+    dirs = []
+    for pat in (os.path.join(INSTALL_ROOT, "*", "ftm_thread.json"), os.path.join(INSTALL_ROOT, "ftm_thread.json"),
+                os.path.join(here, "ftm_thread.json"), os.path.join(here, "*", "ftm_thread.json")):
+        for p in sorted(glob.glob(pat)):
+            d = os.path.realpath(os.path.dirname(p))
+            if d not in dirs:
+                dirs.append(d)
+    return dirs
+
+
+def load_manifest(d):
+    try:
+        m = json.loads(open(os.path.join(d, "ftm_thread.json")).read())
+        m["resolved"], m["built"], m["thread"]
+    except (OSError, ValueError, KeyError) as e:
+        sys.exit("%s: not a manifest written by resolve_addrs.py and build.py (%s)" % (d, e))
+    return m
+
+
+def region_state(m, d, base, which):
+    """'original' if the live bytes at the handler / the cave are the manifest's snapshot of the
+    firmware's own code, 'patched' if they are this manifest's own module, else None."""
+    r, b = m["resolved"], m["built"]
+    key, mod = ("ftm_common_get_thermistor_read", "stub") if which == "handler" else ("ftm_common_get_aclr", "entry")
+    try:
+        mine = open(os.path.join(d, b[mod]["file"]), "rb").read()[:32]
+    except OSError:
+        return None  # not a build directory (no modules): not a candidate
+    live = read_mem(phys(r[key]["va"], base), 32)
+    if live is None:
+        return None
+    if live.hex() == r[key]["orig32"]:
+        return "original"
+    if live[:len(mine)] == mine:
+        return "patched"
+    return None
+
+
+def select_manifest(hint, base):
+    """(dir, manifest, state) for the firmware in memory. state: 'original' (nothing patched), 'patched'
+    (this manifest's thread launcher is in place), 'sandbox' (only the cave: launched through the
+    sandbox), or None with --dir when the firmware does not look like the manifest at all."""
+    dirs = manifest_dirs(hint)
+    if not dirs:
+        sys.exit("no ftm_thread.json: install one directory per firmware under %s/<name>/, or pass --dir"
+                 % INSTALL_ROOT)
+    found = []
+    for d in dirs:
+        m = load_manifest(d)
+        h, c = region_state(m, d, base, "handler"), region_state(m, d, base, "cave")
+        if h is None or c is None:
+            continue  # not this firmware (or something else sits at its addresses)
+        if c == "original":
+            state = "original"   # none of this manifest's modules is in memory
+        elif h == "patched":
+            state = "patched"    # the FTM launcher and the entry are in place
+        else:
+            state = "sandbox"    # the entry is in the cave, the handler is untouched: a sandbox launch
+        found.append((d, m, state))
+    if hint:
+        if not found:
+            return dirs[0], load_manifest(dirs[0]), None
+        return found[0]
+    if not found:
+        sys.exit("none of the %d manifest(s) matches the firmware in memory (%s): the firmware is not the "
+                 "one they were made for - build a manifest for it (hotpatch/README.md)"
+                 % (len(dirs), ", ".join(dirs)))
+    if len(found) > 1:
+        # two manifests for one firmware: the one that launched the running thread (named in the state
+        # file) wins; without such a file the choice is the operator's
+        launched = [f for f in found if f[2] != "original" and (read_state(f[1]) or {}).get("dir") == os.path.realpath(f[0])]
+        if launched:
+            return launched[0]
+        sys.exit("%d manifests match the firmware in memory (%s): keep one per firmware, or pass --dir"
+                 % (len(found), ", ".join(d for d, _, _ in found)))
+    return found[0]
+
+
+# ---- the state file ------------------------------------------------------------
+
+def state_path(m):
+    return m["thread"].get("state_file", "/run/sdr/hotpatch_thread")
+
+
+def read_state(m):
+    """The state file of manifest m as a dict, or None when it is absent or unreadable."""
+    try:
+        return json.loads(open(state_path(m)).read())
+    except (OSError, ValueError):
+        return None
+
+
+def write_state(d, m, ctrl_pa, scratch_va, launcher):
+    path = state_path(m)
+    th = m["thread"]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # The alive counter sits at region+0x50 = ctrl+0x30 (entry.c COUNTER_OFF - CTRL_OFF); sdrd polls it by
+    # PA to tell a live thread from a stale ctrl block. gen ties the file to this modem boot: the fast
+    # alive-check ignores a file from an earlier boot (stale ctrl_pa). Every number is a bare integer:
+    # sdrd's reader has no JSON parser.
+    doc = {"ctrl_pa": ctrl_pa, "scratch_va": scratch_va, "counter_pa": ctrl_pa + COUNTER_OFF - CTRL_OFF,
+           "gen": modem_generation(),
+           "iat_base": int(m["iat"]["base"], 16), "fingerprint": m["fingerprint"],
+           "disc_magic64": int(th["disc_magic64"], 16),
+           "region_pa": int(th["region_pa"], 16),  # DT region base (ctrl at +0x20)
+           "map_va": int(th["map_va"], 16),        # VA the single mapping is at (== region_pa)
+           "map_bytes": int(th["map_bytes"], 16),  # size of entry.c's one qurt_mapping_create call
+           "ring_off": int(th["ring_off"], 16),    # DMA ring offset inside that same mapping
+           "scratch_bytes": th["scratch_bytes"],
+           "profile": os.path.basename(d), "dir": os.path.realpath(d), "launcher": launcher}
+    with open(path, "w") as f:
+        json.dump(doc, f)
+    print("hotpatch-apply: wrote %s (ctrl_pa %#x, scratch_va %#x)" % (path, ctrl_pa, scratch_va))
+
+
+# ---- alive check ------------------------------------------------------------
+
+def thread_active(region_pa, allow_program):
+    """The ctrl block at region_pa has the magic and the thread is active: its alive counter moves, or
+    (allow_program) it sits inside a DSP program - status IDLE with a seq that is not acked yet:
+    during a stream the counter only moves between commands."""
+    w = read_mem(region_pa + CTRL_OFF, COUNTER_OFF - CTRL_OFF + 4)
+    if w is None:
+        return False
+    c = struct.unpack("<%dI" % (len(w) // 4), w)
+    if c[0] != CTRL_MAGIC:
+        return False
+    if allow_program and c[6] == STATUS_IDLE and c[2] != c[1]:
+        return True
+    c0 = c[-1]
+    for _ in range(10):
+        time.sleep(0.03)
+        w = read_mem(region_pa + COUNTER_OFF, 4)
+        if w is None:
+            return False
+        c1, = struct.unpack("<I", w)
+        if c1 != c0:
+            return True
+        c0 = c1
+    return False  # magic present but the counter is frozen: the thread is not running
+
+
+def is_alive(d, m):
+    """True if the thread of manifest m (directory d) runs: the modem is up, the discovery header at
+    the region PA has the magic, the ctrl block has the magic, and the thread is active (thread_active).
+    With a state file of this modem boot (fast, and the only case in which a thread that sits inside a
+    DSP program counts: a block left behind by a modem that died mid-program would otherwise look
+    alive), else from the header alone - then the counter must move."""
+    if modem_state() != "running":
+        return False
+    region_pa = int(m["thread"]["region_pa"], 16)
+    st = read_state(m)
+    if st is not None and st.get("gen") == modem_generation() and st.get("dir") == os.path.realpath(d):
+        return thread_active(region_pa, allow_program=True)
+    hdr = read_mem(region_pa, 20)  # magic(8) + ctrl(4) + scratch(4) + version(4)
+    if hdr is None or struct.unpack("<Q", hdr[:8])[0] != int(m["thread"]["disc_magic64"], 16):
+        return False
+    return thread_active(region_pa, allow_program=False)
+
+
+# ---- deploy -----------------------------------------------------------------
+
+def fill_iat(fd, m):
+    """Write the Import Address Table (hotpatch/IAT_DESIGN.md) that the DSP programs of
+    sdr/dsp/ use firmware addresses through: slot i holds the address (function or data) of
+    entry i, 0 for an optional symbol that resolve_addrs.py did not find. Done before any
+    program runs. IMEM is not cleared by a modem restart, so every slot is written."""
+    iat = m["iat"]
+    iat_base = int(iat["base"], 16)
+    words = [0] * iat["nslots"]
+    for e in iat["entries"]:
+        words[e["slot"]] = e["va"]
+    data = struct.pack("<%dI" % len(words), *words)
+    os.pwrite(fd, data, iat_base)
+    assert os.pread(fd, len(data), iat_base) == data, "IAT write verification failed"
+
+
+def deploy(d, m, base, sandbox=False):
+    r, b, th = m["resolved"], m["built"], m["thread"]
+    fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+
+    # safety: the live bytes must still be the manifest's snapshot of the original code
+    patched = ("entry",) if sandbox else ("entry", "stub")
+    keys = {"entry": "ftm_common_get_aclr", "stub": "ftm_common_get_thermistor_read"}
+    for key in patched:
+        pa = phys(r[keys[key]]["va"], base)
+        live = os.pread(fd, 32, pa)
+        if live.hex() != r[keys[key]]["orig32"]:
+            os.close(fd)
+            sys.exit("live bytes at %s (%#x) do not match the manifest\n"
+                     "  live: %s\n  want: %s\n"
+                     "wrong firmware or already patched?"
+                     % (keys[key], r[keys[key]]["va"], live.hex(), r[keys[key]]["orig32"]))
+
+    # write entry first, stub last (the stub only exists on the FTM path)
+    for key in patched:
+        data = open(os.path.join(d, b[key]["file"]), "rb").read()
+        pa   = phys(b[key]["va"], base)
+        os.pwrite(fd, data, pa)
+        assert os.pread(fd, len(data), pa) == data, "%s write verification failed" % key
+    # the thread maps the DT region and keeps the ctrl block there. Publish the region's physical base
+    # to the IMEM mailbox so the thread can map it, and wipe the discovery header at that PA first so a
+    # stale magic from an earlier boot cannot look like a live thread (a restart does not clear DDR).
+    region_pa = int(th["region_pa"], 16)
+    os.pwrite(fd, b"\x00" * 0x60, region_pa)                  # header + ctrl + counter area
+    # the copy program's block (sdrd's ring chunk) keeps the status of a stream that died with the modem: clear its
+    # magic, so sdrd does not take it for a program of a previous run of its own (it stops those before starting)
+    if "ring_off" in th:
+        os.pwrite(fd, b"\x00" * 4, region_pa + int(th["ring_off"], 16))
+    os.pwrite(fd, struct.pack("<I", region_pa), int(th["map_pa_word"], 16))
+    fill_iat(fd, m)
+    os.close(fd)
+
+
+# ---- launch -----------------------------------------------------------------
+
+def trigger():
+    dev = "/dev/wwan0qcdm0"
+    fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
+    for payload in (ENTER_TEST_MODE, FTM_CMD_165):
+        os.write(fd, hdlc_frame(payload))
+        time.sleep(1.0)
+        try:
+            while os.read(fd, 4096):
+                pass
+        except BlockingIOError:
+            pass
+    os.close(fd)
+
+
+def sandbox_call(fd, ctrl_pa, fn, a0, d0, d1, timeout=5.0):
+    """One CALL_FN through the rf_sandbox task's ctrl block (same protocol as the thread's); the
+    program's return value, or None when it is not acknowledged in time."""
+    def rd(pa): return struct.unpack("<I", os.pread(fd, 4, pa))[0]
+    def wr(pa, v): os.pwrite(fd, struct.pack("<I", v), pa)
+    seq = rd(ctrl_pa + 4)
+    wr(ctrl_pa + 0x0C, CMD_CALL_FN); wr(ctrl_pa + 0x10, fn); wr(ctrl_pa + 0x14, a0)
+    wr(ctrl_pa + 0x28, d0);          wr(ctrl_pa + 0x2C, d1)
+    wr(ctrl_pa + 4, seq + 1)  # a new seq starts the command
+    deadline = time.time() + timeout
+    while rd(ctrl_pa + 8) != (seq + 1) & 0xffffffff:
+        if time.time() > deadline:
+            return None
+        time.sleep(0.01)
+    return rd(ctrl_pa + 0x1C)
+
+
+def sandbox_ctrl(base):
+    """(ctrl_pa, scratch_va) of the rf_sandbox task, from its IMEM table; exits when there is none (the
+    stock firmware) or the task is busy. Checked before anything is written."""
+    t = read_mem(SBFR_TABLE, 20)
+    if t is None or struct.unpack("<I", t[:4])[0] != SBFR_MAGIC:
+        sys.exit("--via-sandbox: no rf_sandbox task on this firmware (no SBFR table in IMEM): it exists on "
+                 "custom builds only (firmware/patches/0007). Use the FTM launcher.")
+    _, version, ctrl_va, scratch_va, counter_va = struct.unpack("<5I", t)
+    ctrl_pa = phys(ctrl_va, base)
+    w = read_mem(ctrl_pa, 12)
+    if w is None or struct.unpack("<3I", w)[0] != CTRL_MAGIC:
+        sys.exit("--via-sandbox: the rf_sandbox task's ctrl block (%#x) has no magic: the task is not up" % ctrl_pa)
+    if struct.unpack("<3I", w)[1] != struct.unpack("<3I", w)[2]:
+        sys.exit("--via-sandbox: the rf_sandbox task is busy (sdrd using it?): stop sdr-sdrd first")
+    return ctrl_pa, scratch_va
+
+
+def launch_via_sandbox(d, m, base):
+    """Development launcher: the rf_sandbox task runs the trampoline (loaded into its scratch area),
+    which creates the thread - no FTM hook, no restart (deploy() wrote the entry into the cave)."""
+    ctrl_pa, scratch_va = sandbox_ctrl(base)
+    fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+    tr = m["built"]["trampoline"]
+    code = open(os.path.join(d, tr["file"]), "rb").read()
+    os.pwrite(fd, code, phys(scratch_va, base))
+    assert os.pread(fd, len(code), phys(scratch_va, base)) == code, "trampoline write verification failed"
+    r = m["resolved"]
+    result = sandbox_call(fd, ctrl_pa, scratch_va + tr["entry"], m["built"]["entry"]["entry_point"],
+                          r["qurt_thread_create"]["va"], r["modem_mem_alloc"]["va"])
+    os.close(fd)
+    if result is None:
+        sys.exit("--via-sandbox: the rf_sandbox task did not acknowledge the trampoline (CALL_FN timeout)")
+    if result != 0:
+        sys.exit("--via-sandbox: qurt_thread_create returned %d (%#x): the thread was not created"
+                 % (result, result))
+    print("hotpatch-apply: the rf_sandbox task started the thread (trampoline at %#x)" % scratch_va)
+
+
+def verify(d, m, base):
+    """Wait for the discovery header the thread wrote at the known region PA, confirm the ctrl magic,
+    run the CALL_FN round trip through the ctrl block and the dead-code scratch, and return
+    (ctrl_pa, scratch_va) for the state file."""
+    th = m["thread"]
+    region_pa, scratch_va = int(th["region_pa"], 16), int(th["scratch"], 16)
+    magic = m["constants"]["ctrl_magic"]
+
+    # the thread maps the region and writes the header on start; give it a moment to appear
+    hdr = None
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        hdr = read_mem(region_pa, 20)
+        if hdr is not None and struct.unpack("<Q", hdr[:8])[0] == int(th["disc_magic64"], 16):
+            break
+        time.sleep(0.1)
+    if hdr is None or struct.unpack("<Q", hdr[:8])[0] != int(th["disc_magic64"], 16):
+        sys.exit("verify: discovery header not written at %#x (the thread did not map the region / did not "
+                 "run). Check: qurt_mapping_create in IAT slot 9, the region PA in the IMEM mailbox, and "
+                 "that the DT reservation exists. Do not retry blindly." % region_pa)
+    _, ctrl_va, scratch_hdr, version = struct.unpack("<QIII", hdr)
+    ctrl_pa = region_pa + CTRL_OFF
+    if ctrl_va != ctrl_pa or scratch_hdr != scratch_va:
+        sys.exit("verify: the header points at ctrl %#x / scratch %#x, the manifest says %#x / %#x: the "
+                 "running thread is not this manifest's" % (ctrl_va, scratch_hdr, ctrl_pa, scratch_va))
+
+    fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+    def rd(pa): return struct.unpack("<I", os.pread(fd, 4, pa))[0]
+    def wr(pa, v): os.pwrite(fd, struct.pack("<I", v), pa)
+
+    # the thread writes the ctrl magic as the first thing it does
+    deadline = time.time() + 5.0
+    while time.time() < deadline and rd(ctrl_pa) != magic:
+        time.sleep(0.05)
+    if rd(ctrl_pa) != magic:
+        os.close(fd); sys.exit("verify: ctrl magic missing at %#x (thread did not start?)" % ctrl_pa)
+    print("hotpatch-apply: thread ctrl block at pa %#x, scratch va %#x" % (ctrl_pa, scratch_va))
+
+    # CALL_FN round trip with the test program, loaded into the dead-code scratch
+    tp = open(os.path.join(d, "test_program.bin"), "rb").read()
+    os.pwrite(fd, tp, phys(scratch_va, base))
+    seq = rd(ctrl_pa + 4)
+    wr(ctrl_pa + 0x0C, CMD_CALL_FN); wr(ctrl_pa + 0x10, scratch_va); wr(ctrl_pa + 0x14, 0)
+    wr(ctrl_pa + 0x28, 0);           wr(ctrl_pa + 0x2C, 0)
+    wr(ctrl_pa + 4, seq + 1)
+    deadline = time.time() + 3
+    while rd(ctrl_pa + 8) != (seq + 1) & 0xffffffff:
+        if time.time() > deadline:
+            os.close(fd); sys.exit("verify: CALL_FN timeout")
+        time.sleep(0.005)
+    result = rd(ctrl_pa + 0x1C)
+    os.close(fd)
+    if result != 0x5A5A:
+        sys.exit("verify: CALL_FN returned %#x, expected 0x5a5a" % result)
+    print("hotpatch-apply: CALL_FN round trip OK (0x5a5a)")
+    return ctrl_pa, scratch_va
+
+
+# ---- main -------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dir", default=None, help="data directory (ftm_thread.json + .bin); default: the one "
+                    "matching the firmware in memory")
+    ap.add_argument("--check", action="store_true", help="only check; exit 0 if running")
+    ap.add_argument("--dry-run", action="store_true", help="say what would be done; write nothing")
+    ap.add_argument("--keep-service", action="store_true",
+                    help="do not stop sdr-sdrd for the modem restart (used by the service's ExecStartPre)")
+    ap.add_argument("--via-sandbox", action="store_true",
+                    help="start the thread from the rf_sandbox task (custom firmware with patches/0007 only): "
+                         "no modem restart, no FTM hook")
+    ap.add_argument("--no-restart", action="store_true",
+                    help="do not restart the modem first (only right after the caller restarted it: the handler body "
+                         "must not have been executed in this boot)")
+    a = ap.parse_args()
+
+    try:
+        os.close(os.open("/dev/mem", os.O_RDONLY | os.O_SYNC))
+    except OSError as e:
+        sys.exit("cannot open /dev/mem (%s): run as root" % e)
+    base = modem_base_pa()
+    d, m, state = select_manifest(a.dir, base)
+    d = os.path.realpath(d)
+    th = m["thread"]
+    print("hotpatch-apply: manifest %s (profile %s, firmware %s): %s"
+          % (d, os.path.basename(d), m["fingerprint"],
+             {"original": "firmware unpatched", "patched": "FTM launcher in place",
+              "sandbox": "thread launched through the sandbox"}.get(state, "NOT this firmware")))
+    if state is None and a.dir:
+        sys.exit("the firmware in memory does not look like the manifest in %s: build a manifest for the "
+                 "running firmware" % d)
+    alive = is_alive(d, m)
+    if a.check:
+        print("running" if alive else "not running")
+        sys.exit(0 if alive else 1)
+    if alive:
+        # the thread may be alive while the state file is gone (e.g. /run cleaned). sdrd needs the
+        # file, so (re)write it from the known region layout instead of leaving sdrd stranded.
+        if read_state(m) is None:
+            write_state(d, m, int(th["region_pa"], 16) + CTRL_OFF, int(th["scratch"], 16),
+                        "sandbox" if state == "sandbox" else "ftm")
+        print("hotpatch-apply: already running")
+        return
+    if a.dry_run:
+        print("hotpatch-apply: not running - would %s, deploy %s and verify"
+              % ("launch through the rf_sandbox task" if a.via_sandbox else
+                 "restart the modem and send FTM 165" if not a.no_restart else "send FTM 165 without a restart",
+                 "the entry into the cave" if a.via_sandbox else "entry + stub"))
+        return
+
+    # drop any state file before the restart: it describes a thread that the restart kills
+    try:
+        os.remove(state_path(m))
+    except OSError:
+        pass
+    if a.via_sandbox:
+        # the sandbox's ctrl block must not be in use while the trampoline runs through it
+        if not a.keep_service:
+            subprocess.run(["systemctl", "stop", "sdr-sdrd"], capture_output=True)
+        sandbox_ctrl(base)  # refuses (before anything is written) when there is no usable sandbox
+    elif a.no_restart:
+        # The caller knows the modem has just (re)started - the service at boot, sdrd after a firmware switch - so
+        # the patched regions cannot have been executed in this boot, and the stub flushes the caches before the
+        # thread starts. At boot the modem may still be coming up: wait for it (the FTM subsystem needs a moment
+        # longer after 'running').
+        deadline = time.time() + 60
+        while modem_state() != "running":
+            if time.time() > deadline:
+                sys.exit("--no-restart: the modem did not come up within 60 s (state %s)" % modem_state())
+            time.sleep(0.5)
+        time.sleep(3)
+    else:
+        modem_restart(a.keep_service)
+    deploy(d, m, base, sandbox=a.via_sandbox)
+    if a.via_sandbox:
+        launch_via_sandbox(d, m, base)
+    else:
+        trigger()
+    ctrl_pa, scratch_va = verify(d, m, base)
+    write_state(d, m, ctrl_pa, scratch_va, "sandbox" if a.via_sandbox else "ftm")
+    print("hotpatch-apply: done")
+
+
+if __name__ == "__main__":
+    main()
