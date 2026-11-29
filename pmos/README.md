@@ -26,7 +26,10 @@ changes needed to work with the modem:
 - **audio module blacklist, firmware switch scripts, console fix**
   - Where: `rootfs/`, installed by `install_config.sh`
   - Purpose: stable boot; switching the modem to a custom firmware image
-    (`qcom-sdr-switch-fw`), and telling the sample service which firmware to work
+    (`qcom-sdr-switch-fw`: stops q6voiced for the modem restart - its Q6 traffic
+    makes the remoteproc stop block - and gives up with a reason instead of
+    hanging when the kernel's remoteproc control is wedged), and telling the
+    sample service which firmware to work
     with (`qcom-sdr-sdrd-fw stock|custom`, kept in `/etc/qcom-sdr/sdrd.conf`; sdrd
     switches the modem to it when another one runs)
   - The audio blacklist is needed only when the modem firmware is switched while

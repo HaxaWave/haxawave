@@ -154,6 +154,16 @@ def modem_generation():
         return 0
 
 
+def set_state(word, timeout):
+    """Write 'stop' or 'start' to the remoteproc's state file under a timeout. The kernel's stop or
+    start can block FOREVER when its remoteproc control is wedged - a kernel oops in the crash
+    recovery leaves the remoteproc's lock held ("Internal error: Oops" with rproc_ in its trace,
+    2026-11-30) - and a caller hanging on it is worse than one that gives up with a reason."""
+    r = subprocess.run(["timeout", str(timeout), "sh", "-c", "echo %s > %s" % (word, MODEM_STATE)],
+                       capture_output=True)
+    return r.returncode == 0
+
+
 def modem_restart(keep_service=False):
     """Stop and start the modem remoteproc, and VERIFY it really restarted. A plain write to the
     state file can be silently ignored on this phone (returns 0, nothing happens, dmesg empty,
@@ -174,8 +184,10 @@ def modem_restart(keep_service=False):
     s = modem_state()
     left_running = (s != "running")
     if s == "running":
-        with open(MODEM_STATE, "w") as f:
-            f.write("stop")
+        if not set_state("stop", 40):
+            raise RuntimeError("the modem's stop did not complete within 40 s: the remoteproc control is wedged (a "
+                               "kernel oops in its crash recovery? check dmesg for 'Internal error: Oops' with rproc_ "
+                               "in the trace) - reboot the phone; nothing was written.")
         for _ in range(20):
             time.sleep(1)
             s = modem_state()
@@ -191,8 +203,9 @@ def modem_restart(keep_service=False):
                 "diag port) or the remoteproc is wedged - reboot the phone; do not retry blindly.")
     # start and wait for running; the modem needs a moment longer after that before the FTM
     # dispatch is ready.
-    with open(MODEM_STATE, "w") as f:
-        f.write("start")
+    if not set_state("start", 45):
+        raise RuntimeError("the modem's start did not complete within 45 s: the remoteproc control is wedged - "
+                           "reboot the phone; nothing was written.")
     running = False
     deadline = time.time() + 30
     while time.time() < deadline:

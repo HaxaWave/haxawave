@@ -15,7 +15,15 @@
 # returns to the stock firmware (unless qcom-sdr-modem-fw.service is enabled).
 # Restart the modem at most once per boot if you can: after several restarts in a row it may end up in a crash loop;
 # if it does not come back, reboot the phone.
+#
+# Two things make the modem's stop hang instead of working, and both are handled here (2026-11-30): q6voiced (call
+# audio routing) keeps the modem's DSP busy and its remoteproc stop blocks - it is stopped for the restart and brought
+# back afterwards; and when the kernel's remoteproc control is wedged (an oops in the crash recovery leaves its lock
+# held - "Internal error: Oops" with rproc_ in the trace, see dmesg) every stop or start blocks forever - the writes
+# to the state file run under `timeout`, and a timeout means: reboot the phone.
 set -eu
+STOP_TIMEOUT=40
+START_TIMEOUT=45
 
 DST=/run/msm-firmware-loader/target
 STOCK=/run/msm-firmware-loader/mnt/modem/image
@@ -29,6 +37,18 @@ done
 [ -n "$RP" ] || { echo "modem remoteproc (4080000.remoteproc) not found" >&2; exit 1; }
 
 state() { cat "$RP/state"; }
+set_state() {   # set_state stop|start TIMEOUT: write the state with a timeout; fails (= wedged) after TIMEOUT seconds
+  if timeout "$2" sh -c "echo $1 > '$RP/state'" 2>/dev/null; then
+    return 0
+  fi
+  echo "the modem's '$1' did not complete within $2 s: the remoteproc control is wedged (kernel oops? see dmesg) - reboot the phone" >&2
+  return 1
+}
+q6voiced_stop() {   # remember whether q6voiced ran, and stop it for the modem restart
+  Q6_WAS=0
+  if systemctl is-active --quiet q6voiced; then Q6_WAS=1; systemctl stop q6voiced; sleep 1; fi
+}
+q6voiced_start() { if [ "$Q6_WAS" = 1 ]; then systemctl start q6voiced || echo "q6voiced did not start" >&2; fi; }
 wait_state() {   # wait_state WANTED SECONDS
   i=0
   while [ "$(state)" != "$1" ]; do
@@ -57,22 +77,26 @@ case "${1:-status}" in
     if [ "$(state)" = running ] && [ "$(selected)" = custom ] && [ "${2:-}" != force ]; then
       echo "custom firmware already running"; exit 0
     fi
-    [ "$(state)" = running ] && { echo stop > "$RP/state"; wait_state offline 20; }
+    q6voiced_stop
+    if [ "$(state)" = running ]; then set_state stop "$STOP_TIMEOUT" || exit 1; wait_state offline 20; fi
     rm -f "$DST"/modem.b* "$DST"/modem.mdt "$DST"/modem.mbn
     cp "$FW_DIR"/modem.* "$DST"/
     ln -sf "$DST/modem.mdt" "$DST/modem.mbn"
-    echo start > "$RP/state"
+    set_state start "$START_TIMEOUT" || exit 1
     wait_state running 30
+    q6voiced_start
     echo "custom firmware running"
     ;;
   stock)
     [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
-    [ "$(state)" = running ] && { echo stop > "$RP/state"; wait_state offline 20; }
+    q6voiced_stop
+    if [ "$(state)" = running ]; then set_state stop "$STOP_TIMEOUT" || exit 1; wait_state offline 20; fi
     rm -f "$DST"/modem.b* "$DST"/modem.mdt "$DST"/modem.mbn
     for f in "$STOCK"/modem.*; do ln -sf "$f" "$DST/$(basename "$f")"; done
     ln -sf "$DST/modem.mdt" "$DST/modem.mbn"
-    echo start > "$RP/state"
+    set_state start "$START_TIMEOUT" || exit 1
     wait_state running 30
+    q6voiced_start
     echo "stock firmware running"
     ;;
   *)
