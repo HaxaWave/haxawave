@@ -5,11 +5,16 @@ Description=SDR sample stream service (modem DSP to TCP)
 After=network.target
 
 [Service]
-# The DSP programs run on the hotpatch worker thread (../hotpatch): hotpatch-apply starts it, restarting the modem
-# first when the FTM hook has to be set again (about 20 s; nothing happens when the thread already runs). The leading
-# "-": when it fails - no manifest for the firmware in memory, the modem offline - sdrd still starts, answers its
-# control port and tries again at the next START, which then says why it cannot stream.
-ExecStartPre=-/usr/local/bin/hotpatch-apply --keep-service
+# The DSP programs run on the hotpatch worker thread (../hotpatch): hotpatch-apply starts it when the service
+# starts. --no-restart: the modem is not restarted for the launch (the stub flushes the DSP caches before the
+# thread starts, so code written a moment ago is served from memory). At boot the modem has just come up, and
+# every restart of it reshuffles the modem's devices on the AP side, which the kernel with the audio drivers
+# loaded does not always survive (an oops in a udev worker, and PID 1 hangs - 2026-11-30, on two restarts in
+# a row). When the thread has died on a patched image hotpatch-apply refuses without the restart, and sdrd's
+# next START relaunches it with one.
+# The leading "-": when it fails - no manifest for the firmware in memory, the modem offline - sdrd still starts,
+# answers its control port and tries again at the next START, which then says why it cannot stream.
+ExecStartPre=-/usr/local/bin/hotpatch-apply --keep-service --no-restart
 ExecStart=/usr/lib/sdr/sdrd
 TimeoutStartSec=180
 Restart=on-failure

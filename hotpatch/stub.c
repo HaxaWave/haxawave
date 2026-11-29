@@ -15,7 +15,8 @@
  * which hotpatch-apply reads at the region PA (entry.c writes it).
  *
  * THREAD_ENTRY_VA (the address the thread starts executing at) is passed with
- * -D by build.py from the linked entry's address; every firmware function is
+ * -D by build.py from the linked entry's address; every firmware function
+ * (qurt_thread_create, modem_mem_alloc, qurt_mem_cache_cleaninvall) is
  * resolved with --defsym at link time. The stub only starts the thread: the
  * thread maps its own region and writes the discovery header (entry.c). The
  * save/restore helpers come from libgcc, not from the firmware (they do not
@@ -38,6 +39,7 @@ typedef struct { char name[16]; u8 tcb_partition, affinity;
 extern void *modem_mem_alloc(u32 size, u32 align);
 extern int qurt_thread_create(unsigned *thread_id, qta_t *attr,
                               void (*entry)(void *), void *arg);
+extern void qurt_mem_cache_cleaninvall(void);
 
 #ifndef THREAD_ENTRY_VA
 #error "build with -DTHREAD_ENTRY_VA=0x... (the linked entry point's address)"
@@ -64,6 +66,11 @@ ftm_rsp_pkt_type ftm_thread_stub(void *ftm_req_data)
     a.stack_size = STACK_SIZE;
     a.stack_addr = modem_mem_alloc(STACK_SIZE, 0);
     if (a.stack_addr != 0) {
+        /* The AP wrote the thread's code into the image (entry.c at the cave) before this ran, through /dev/mem:
+         * a line of it that the DSP fetched before must not be served from the instruction cache when the
+         * thread starts. The flush is what makes a launch without a modem restart possible (hotpatch-apply
+         * --no-restart); with a restart it is redundant. */
+        qurt_mem_cache_cleaninvall();
         /* the thread takes no argument: it maps its own region (entry.c) */
         qurt_thread_create(&tid, &a, (void (*)(void *))THREAD_ENTRY_VA, (void *)0);
     }

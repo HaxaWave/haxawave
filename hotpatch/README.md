@@ -19,7 +19,8 @@ development freedom - and can start the same thread without a restart
 The modem restores the original firmware on every restart (remoteproc loads
 from flash), so the effect of one `hotpatch-apply` run lasts until the modem is
 stopped. `sdrd` runs `hotpatch-apply` again when it finds no thread (the
-service does it before `sdrd` starts, `sdr-sdrd.service`).
+service does it before `sdrd` starts, `sdr-sdrd.service` - with `--no-restart`:
+at boot the modem has just come up, so the launch needs no restart of it).
 
 **Status (2026-11-29).** Everything here was developed and measured on the
 stock image of one Wileyfox Swift; see [Verification](#verification) for what
@@ -155,10 +156,12 @@ first 32 bytes never became visible to the DSP; `QURT_MEM_CACHE_NONE_SHARED` is
 the attribute meant for AP/DSP sharing.
 
 **The trigger** (`stub.c`). The body of FTM command 165
-(`FTM_GET_UNIFIED_ENH_THERM`) is replaced with a 156-byte stub. The FTM
-dispatcher calls it with the standard sret convention; the stub creates the
-thread (stack from `modem_mem_alloc`, priority 254) and returns `NO_RSP` - the
-dispatcher drops the packet, the AP sees no reply for this one command. The
+(`FTM_GET_UNIFIED_ENH_THERM`) is replaced with a 168-byte stub. The FTM
+dispatcher calls it with the standard sret convention; the stub flushes the
+DSP caches (`qurt_mem_cache_cleaninvall`: the thread's code was written into
+the image a moment before, and must not be served from a stale line), creates
+the thread (stack from `modem_mem_alloc`, priority 254) and returns `NO_RSP` -
+the dispatcher drops the packet, the AP sees no reply for this one command. The
 thread then maps the region and writes the header; `hotpatch-apply` reads the
 header at the region PA (it knows the PA: no scan), checks the control block
 and runs a `CALL_FN` round trip with a 12-byte test program.
@@ -192,6 +195,11 @@ error unless the state file names the one that launched the running thread.
 `sdrd` names the firmware it works with (`qcom-sdr-sdrd-fw`, `sdr/README.md`) and
 switches the modem to it when another one runs; right after such a switch it
 calls `hotpatch-apply --no-restart` (the modem was restarted a moment before).
+The service does the same at boot, after waiting for the modem to come up:
+the launch costs no modem restart there. Every restart of the modem reshuffles
+its devices on the AP side, and the kernel of this phone with the audio
+drivers loaded has oopsed on that (a udev worker; PID 1 then hangs) - once,
+on two restarts in a row - so the fewer the better (`pmos/README.md`).
 
 **The state file** (`/run/sdr/hotpatch_thread`, `thread.state_file` in the
 manifest): `ctrl_pa`, `counter_pa`, `scratch_va`, `region_pa`, `ring_off`, the

@@ -139,9 +139,10 @@ def main():
          "-DTHREAD_ENTRY_VA=0x%x" % entry_point,
          "-c", here / "stub.c", "-o", out / "ftm_thread_stub.o"])
     link(a.tools, out / "ftm_thread_stub.o", stub_ld,
-         dict(defsyms_common,
+         dict(qurt_mem_cache_cleaninvall=r["qurt_mem_cache_cleaninvall"]["va"],
               qurt_thread_create=r["qurt_thread_create"]["va"],
-              modem_mem_alloc=r["modem_mem_alloc"]["va"]),
+              modem_mem_alloc=r["modem_mem_alloc"]["va"],
+              _SDA_BASE_=gp),
          out / "ftm_thread_stub.elf", libgcc)
     stub_size = len(to_binary(hb, out / "ftm_thread_stub.elf", out / "ftm_thread_stub.bin"))
     print("ftm_thread_stub.bin: %d B (budget %d)" % (stub_size, handler["size"]))

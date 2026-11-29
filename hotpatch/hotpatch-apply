@@ -644,10 +644,15 @@ def main():
             subprocess.run(["systemctl", "stop", "sdr-sdrd"], capture_output=True)
         sandbox_ctrl(base)  # refuses (before anything is written) when there is no usable sandbox
     elif a.no_restart:
-        # the caller (sdrd after a firmware switch) restarted the modem a moment ago: the patched regions cannot
-        # have been executed in this boot. Only the FTM subsystem needs a moment after 'running'.
-        if modem_state() != "running":
-            sys.exit("--no-restart: the modem is not running (state %s)" % modem_state())
+        # The caller knows the modem has just (re)started - the service at boot, sdrd after a firmware switch - so
+        # the patched regions cannot have been executed in this boot, and the stub flushes the caches before the
+        # thread starts. At boot the modem may still be coming up: wait for it (the FTM subsystem needs a moment
+        # longer after 'running').
+        deadline = time.time() + 60
+        while modem_state() != "running":
+            if time.time() > deadline:
+                sys.exit("--no-restart: the modem did not come up within 60 s (state %s)" % modem_state())
+            time.sleep(0.5)
         time.sleep(3)
     else:
         modem_restart(a.keep_service)
