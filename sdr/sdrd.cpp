@@ -1665,7 +1665,7 @@ static const double RATE_MAX        = 14.8e6;
 static const double M_MIN = 0.6, M_MAX = 0.9999999;
 // clock divider, mux, ADC logic, decimator, resampler config, T2BYT1M1
 static const u32   FS_REGS[6] = { 0xEC181138u, 0xEC180068u, 0xEC360004u, 0xEC3640B4u, 0xEC364088u, 0xEC36408Cu };
-static const char* FS_FILE    = "/run/sdr/fs_orig";
+static const double M_NOMINAL = 0.875; // T2BYT1M1 that gives exactly 7.68 MS/s in mode A (no oscillator correction)
 struct RatePlan {
     int    mode;
     u32    m_reg;
@@ -1725,61 +1725,41 @@ static RatePlan plan_rate(double fs, double m0)
     best.t1      = (u32)t1;
     return best;
 }
-static void save_fs_orig()
-{
-    Ctrl c;
-    if (!ctrl_get(&c))
-        return;
-    mkdir("/run/sdr", 0755);
-    FILE* f = fopen(FS_FILE, "w");
-    if (!f)
-        return;
-    fprintf(f, "%u", c.w[SB_SEQ]);
-    for (int i = 0; i < 6; i++)
-        fprintf(f, " %u", g_fs_orig[i]);
-    fprintf(f, "\n");
-    fclose(f);
-}
-// the factory values survive a restart of this service (same validity rule as the memory block)
-static void load_fs_orig()
-{
-    if (g_fs_have)
-        return;
-    FILE* f = fopen(FS_FILE, "r");
-    if (!f)
-        return;
-    unsigned seq = 0, v[6];
-    int      n   = fscanf(f, "%u %u %u %u %u %u %u", &seq, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]);
-    fclose(f);
-    Ctrl c;
-    if (n != 7 || !ctrl_get(&c) || c.w[SB_SEQ] < seq)
-        return;
-    for (int i = 0; i < 6; i++)
-        g_fs_orig[i] = v[i];
-    g_fs_have = true;
-}
 // Programs the clock, decimator and resampler for g_want_fs; sets g_cur_fs to the rate actually reached. Needs an idle
-// sandbox.
+// executor.
+//
+// The chain is programmed from the mode's table, register by register, and a register that already holds the wanted
+// value is left alone. The state the firmware leaves the chain in depends on what it tuned last (measured on the stock
+// image: mode A after a band 8 channel; decimation 4 with m = 0.6 after a band 3 channel, where the stream ran at
+// 18 MS/s while this function believed 7.68), so nothing is assumed about it: the live registers decide at every
+// START, which also covers "band 8, then band 3".
+//
+// The registers are read once per modem boot, before this service programs anything, and kept in memory only. The
+// firmware's T2BYT1M1 is its correction of the oscillator error for a chain in mode A: only then is it used as m0 of
+// the plan. In any other state nothing can be derived from it, and the nominal clock is assumed (exactly 7.68 MS/s in
+// mode A): a few ppm, logged.
 static bool apply_rate()
 {
-    load_fs_orig();
     if (!g_fs_have) {
         for (int i = 0; i < 6; i++)
             g_fs_orig[i] = reg_read(FS_REGS[i]);
         g_fs_have = true;
-        save_fs_orig();
+    }
+    const RateMode& A         = RATE_MODES[0];
+    bool            factory_a = g_fs_orig[0] == A.misc && g_fs_orig[1] == A.mux && g_fs_orig[2] == A.logic &&
+                          g_fs_orig[3] == A.wb_dec;
+    if (!factory_a) {
+        logf_("sample-rate chain: the firmware's state is not mode A (%u %u %u %u %u %u), programming to the table and "
+              "assuming the nominal clock",
+              g_fs_orig[0], g_fs_orig[1], g_fs_orig[2], g_fs_orig[3], g_fs_orig[4], g_fs_orig[5]);
+        g_fs_orig[5] = (u32)std_round(M_NOMINAL * 4294967296.0);
     }
     double          m0      = g_fs_orig[5] / 4294967296.0;
     RatePlan        P       = plan_rate(g_want_fs, m0);
     const RateMode& M       = RATE_MODES[P.mode];
-    u32             want[6] = { M.misc, M.mux, M.logic, M.wb_dec, P.mode == 0 ? g_fs_orig[4] : (P.t1 << 14), P.m_reg };
-    // mode A = the factory state
-    if (P.mode == 0) {
-        want[0] = g_fs_orig[0];
-        want[1] = g_fs_orig[1];
-        want[2] = g_fs_orig[2];
-        want[3] = g_fs_orig[3];
-    }
+    u32             want[6] = { M.misc, M.mux, M.logic, M.wb_dec, P.t1 << 14, P.m_reg };
+    if (P.mode == 0 && factory_a)
+        want[4] = g_fs_orig[4]; // a chain that is in mode A already: keep its resampler configuration
     for (int i = 0; i < 6; i++) {
         if (i < 5 && reg_read(FS_REGS[i]) == want[i])
             continue;
@@ -1790,6 +1770,12 @@ static bool apply_rate()
     }
     if (!reg_write(0xEC364090u, 0x3u))
         return false; // resampler command: load the new factor
+    for (int i = 0; i < 5; i++) { // a register that did not take its value leaves the chain in another state
+        u32 r = reg_read(FS_REGS[i]);
+        if (r != want[i])
+            logf_("sample-rate register %d (%#x) holds %#x, wrote %#x: the chain is not in the planned state", i,
+                  FS_REGS[i], r, want[i]);
+    }
     g_cur_fs     = P.actual;
     g_applied_fs = g_want_fs;
     logf_("sample rate %.6f MS/s (mode %s%s)", P.actual / 1e6, M.name, P.clamped ? ", clamped" : "");
@@ -2101,7 +2087,7 @@ static void handle(int fd, char* line)
         if (fs <= 0)
             reply(fd, "ERR usage: RATE <Hz>");
         else {
-            RatePlan P = plan_rate(fs, g_fs_have ? g_fs_orig[5] / 4294967296.0 : 0xDFFF4720u / 4294967296.0);
+            RatePlan P = plan_rate(fs, g_fs_have ? g_fs_orig[5] / 4294967296.0 : M_NOMINAL); // see apply_rate
             g_want_fs  = P.actual;
             reply(fd, "OK rate=%.0f mode=%s clamped=%d", P.actual, RATE_MODES[P.mode].name, P.clamped ? 1 : 0);
         }
