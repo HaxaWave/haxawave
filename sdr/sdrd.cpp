@@ -24,6 +24,8 @@
 //   START        -> brings up the test mode on the tuned channel, starts the copy program and the sample server;
 //                   the client then connects to <sample port>
 //   STOP         -> stops the copy program and the sample server
+//   ONLINE       -> OK online: leaves the test mode (the modem works normally again and ModemManager is started);
+//                   the next START enters it again. Done by itself after IDLE_ONLINE seconds without a stream
 //   STATUS       -> OK state=<idle|running> rate=<Hz> band=<b> earfcn=<n> fc=<Hz> gain=<s> bw=<name> port=<rf port>
 //                   records=<n> late=<n> slips=<n> clients=<n>
 //
@@ -69,6 +71,8 @@ static const char*  g_hotpatch_apply = "/usr/local/bin/hotpatch-apply"; // start
 static const char*  g_sdrd_conf    = "/etc/qcom-sdr/sdrd.conf";
 static const char*  g_fw_switch    = "/usr/local/sbin/qcom-sdr-switch-fw"; // switches the modem between the two
 static const char*  g_fw_option    = 0;                                    // --firmware stock|custom
+static int          g_idle_online  = -1;   // --idle-online N: seconds without a stream before the test mode is left; -1: IDLE_ONLINE of the file
+static double       g_idle_since   = 0;    // when the stream last stopped (0: not idle / nothing to leave)
 static int          g_ctl_port = 5701, g_data_port = 5700;
 static const u32    DEFAULT_EARFCN = 1940; // band 3, 1879.0 MHz
 static const char*  g_luts_path    = "/usr/lib/sdr/wtr_luts.bin";
@@ -1868,29 +1872,38 @@ static bool thread_live()
     }
     return false;
 }
+// A setting of the configuration file (a shell-style file: KEY=value lines, '#' comments), read afresh at every call.
+static bool conf_get(const char* key, char* out, size_t n)
+{
+    FILE* f = fopen(g_sdrd_conf, "r");
+    if (!f)
+        return false;
+    char   line[256];
+    size_t kl  = strlen(key);
+    bool   got = false;
+    while (fgets(line, sizeof line, f)) {
+        if (line[0] == '#' || strncmp(line, key, kl) || line[kl] != '=')
+            continue;
+        char* v = line + kl + 1;
+        char* e = strpbrk(v, " \t\r\n#\"'");
+        if (e)
+            *e = 0;
+        snprintf(out, n, "%.*s", (int)n - 1, v);
+        got = true;
+    }
+    fclose(f);
+    return got;
+}
+
 // The firmware this service works with, as named in its configuration (FIRMWARE=stock|custom, --firmware overrides):
 // "stock", "custom", or 0 when none is configured. "?" when the setting is not understood.
 static const char* fw_wanted()
 {
     if (g_fw_option)
         return g_fw_option;
-    FILE* f = fopen(g_sdrd_conf, "r");
-    if (!f)
-        return 0;
     static char want[16];
-    char line[256];
     want[0] = 0;
-    while (fgets(line, sizeof line, f)) {
-        if (line[0] == '#' || strncmp(line, "FIRMWARE=", 9)) // a shell-style file: KEY=value, '#' comments
-            continue;
-        char* v = line + strlen("FIRMWARE=");
-        char* e = strpbrk(v, " \t\r\n#\"'");
-        if (e)
-            *e = 0;
-        snprintf(want, sizeof want, "%.*s", (int)sizeof want - 1, v);
-    }
-    fclose(f);
-    if (!want[0])
+    if (!conf_get("FIRMWARE", want, sizeof want) || !want[0])
         return 0;
     if (strcmp(want, "stock") && strcmp(want, "custom")) {
         logf_("FIRMWARE in %s is \"%s\": stock or custom", g_sdrd_conf, want);
@@ -2028,6 +2041,37 @@ static void log_measured_rate()
         return; // the head barely moves: nothing to measure
     logf_("measured sample rate %.3f MS/s (programmed %.3f)", g_cur_fs * ratio / n / 1e6, g_cur_fs / 1e6);
 }
+// Leaves the test mode and lets the modem work normally again (online: it searches for a network, ModemManager gets it
+// back). The order matters: the copy program stops first, the receive path pins go back to the firmware, then the LTE
+// non-signalling test is stopped (ns504 - it holds the receive chain; leaving the mode with it running ended in an
+// assertion of the WCDMA layer-1 transceiver manager, "WL1_TRM: Failed to get primary", 45 s later), then the
+// mode change to online (diag 0x29, mode 4: the counterpart of the mode 3 that ns_up sends; the firmware maps it to
+// SYS_OPRT_MODE_ONLINE), and only then ModemManager. The next START enters the test mode again from scratch; the
+// worker thread is untouched (the modem is not restarted). False (and the state of the test mode is kept as it was)
+// when the modem did not take the mode change.
+static void stop_stream();
+static bool go_online()
+{
+    if (!g_ns_up)
+        return true; // this service has not entered the test mode since the modem started: nothing to leave
+    unsigned char r[1200], z[10] = {};
+    stop_stream();
+    set_path_pins(false);
+    if (!ftm_ns(NS_STOP, z, 0, 8, NS_OK, NS_ALREADY_DONE, r, 0))
+        logf_("the test did not stop cleanly (ns504): going on");
+    const unsigned char online[3] = { 0x29, 0x04, 0x00 };
+    int                 l         = diag_request(online, 3, 6, r);
+    if (l < 3 || r[0] != 0x29 || r[1] != 0x04) {
+        logf_("the modem did not take the mode change to online (reply of %d bytes)", l);
+        return false;
+    }
+    reset_modem_state(); // everything learnt about the test mode: the next START enters it again
+    if (system("systemctl unmask --runtime ModemManager") || system("systemctl start ModemManager"))
+        logf_("could not start ModemManager");
+    g_idle_since = 0;
+    logf_("the test mode is left: the modem is online (ModemManager started)");
+    return true;
+}
 static bool start_stream()
 {
     double           t0      = now_s();
@@ -2110,6 +2154,7 @@ static void stop_stream()
         wait_done(5.0);
         g_running = false;
     }
+    g_idle_since = now_s();
 }
 
 // ---------------- control server
@@ -2244,6 +2289,12 @@ static void handle(int fd, char* line)
     } else if (!strcmp(line, "STOP")) {
         stop_stream();
         reply(fd, "OK stopped");
+    } else if (!strcmp(line, "ONLINE")) {
+        // leave the test mode: the modem works normally again (see go_online); the next START enters it again
+        if (go_online())
+            reply(fd, "OK online");
+        else
+            reply(fd, "ERR the modem did not leave the test mode (see the service log)");
     } else if (!strcmp(line, "STATUS")) {
         reap_server();
         bool        ok = g_block && g_running;
@@ -2325,6 +2376,8 @@ int main(int argc, char** argv)
             }
         } else if (!strcmp(argv[i], "--config") && i + 1 < argc)
             g_sdrd_conf = argv[++i];
+        else if (!strcmp(argv[i], "--idle-online") && i + 1 < argc)
+            g_idle_online = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--oem")) {
             // accepted and ignored: the former switch for the stock firmware, which is no special case
         }
@@ -2334,7 +2387,7 @@ int main(int argc, char** argv)
             fprintf(stderr,
                     "usage: sdrd [--blobs FILE] [--moving-ms N] [--luts FILE] [--tune FILE] [--sample-server FILE] "
                     "[--control-port N] [--sample-port N] [--queue-mb N] [--thread-state FILE] [--hotpatch-apply PATH] "
-                    "[--config FILE] [--firmware stock|custom]\n");
+                    "[--config FILE] [--firmware stock|custom] [--idle-online SECONDS]\n");
             return 2;
         }
     }
@@ -2378,6 +2431,18 @@ int main(int argc, char** argv)
         struct pollfd pf = { ls, POLLIN, 0 };
         if (poll(&pf, 1, 1000) <= 0) {
             pthread_mutex_lock(&g_lock);
+            if (g_ns_up && !g_running && g_idle_since > 0) {
+                int n = g_idle_online;
+                if (n < 0) {
+                    char v[16] = "";
+                    n          = conf_get("IDLE_ONLINE", v, sizeof v) ? atoi(v) : 0;
+                }
+                if (n > 0 && now_s() - g_idle_since > n) {
+                    logf_("no stream for %d s: leaving the test mode", n);
+                    if (!go_online())
+                        g_idle_since = now_s(); // try again after another period
+                }
+            }
             reap_server();
             // The sender ends when its client leaves. While the copy program runs, a new one takes over, so a client
             // that reconnects (or sat in the listen queue while no sender existed) is served instead of waiting
@@ -2398,9 +2463,19 @@ int main(int argc, char** argv)
         if (pthread_create(&t, &at, client_thread, (void*)(intptr_t)c))
             close(c);
     }
-    // leave the DSP idle when the service is stopped
+    // leave the DSP idle when the service is stopped - and, when the leaving of the test mode is on (IDLE_ONLINE), the
+    // modem in its normal mode: a service that is stopped or restarted should not leave the phone without a network
     pthread_mutex_lock(&g_lock);
     stop_stream();
+    {
+        int n = g_idle_online;
+        if (n < 0) {
+            char v[16] = "";
+            n          = conf_get("IDLE_ONLINE", v, sizeof v) ? atoi(v) : 0;
+        }
+        if (n > 0 && g_ns_up)
+            go_online();
+    }
     pthread_mutex_unlock(&g_lock);
     return 0;
 }

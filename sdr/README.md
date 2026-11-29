@@ -43,10 +43,15 @@ it to that firmware only when another one runs.
   offered; above it records would be lost after about two minutes.
 - While streaming, the modem is in the LTE factory test mode: ModemManager is
   stopped and masked (otherwise NetworkManager starts it again and the modem
-  crashes) and there is no mobile data or telephony. Stopping the stream does
-  not bring them back; run
+  crashes) and there is no mobile data or telephony. `sdrd` leaves the test mode
+  by itself `IDLE_ONLINE` seconds (60 by default) after the stream stopped, and
+  when the service is stopped: the modem works normally again and ModemManager
+  is started (about 10 s; the next stream start enters the test mode again,
+  about 10 s as well). The `ONLINE` command does it at once. Set
+  `IDLE_ONLINE=0` in `/etc/qcom-sdr/sdrd.conf` to stay in the test mode until the
+  modem restarts (the old behaviour: then run
   `sudo systemctl unmask --runtime ModemManager && sudo systemctl start ModemManager`
-  or reboot the phone.
+  after a restart of the modem, or reboot the phone).
 
 ## Controls
 
@@ -214,7 +219,9 @@ times per second.
 with, instead of `FIRMWARE` in `/etc/qcom-sdr/sdrd.conf` (`--config FILE` names
 another file); the file is read at every stream start, so
 `sudo qcom-sdr-sdrd-fw custom` takes effect with the next stream and needs no
-restart. `--queue-mb N` size of the sender queue
+restart. `IDLE_ONLINE=N` in the same file (or `--idle-online N`): seconds
+without a stream after which `sdrd` leaves the test mode (see above; 0: never).
+`--queue-mb N` size of the sender queue
 (default 4 MB = 0.1 s at 14.8 MS/s; a client that falls behind loses records
 instead of getting everything late); `--thread-state FILE` where `hotpatch-apply`
 records the worker thread (default `/run/sdr/hotpatch_thread`);

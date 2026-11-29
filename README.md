@@ -256,9 +256,13 @@ receive on a given channel. That makes it the easiest way to take manual control
 of the receiver, and it is why the phone has no network while a stream runs.
 `sdrd` handles FTM for you; it also stops and masks ModemManager for that time
 (NetworkManager would otherwise start it again, and its start-up commands crash
-the modem). Stopping the stream does not bring the network back: reboot the
-phone, or run
-`sudo systemctl unmask --runtime ModemManager && sudo systemctl start ModemManager`.
+the modem). A minute after the stream stopped (and when the service is stopped)
+`sdrd` leaves the test mode again: it stops the test, switches the modem to its
+online mode with the diagnostic mode-change command (the counterpart of the one
+that entered the test mode) and gives ModemManager back - no modem restart. The
+order matters: leaving the mode with the test still running ended in an assertion
+of the WCDMA layer 1 after 45 s. `IDLE_ONLINE` in `/etc/qcom-sdr/sdrd.conf`
+sets the delay (0: never).
 
 ## Install
 
