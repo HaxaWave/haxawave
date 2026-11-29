@@ -36,6 +36,7 @@ but has not been run on a phone: it needs a dead-code window of that image
 | `build-manifest.sh` | once per firmware, offline | PC; the two steps above in one go |
 | `hotpatch-apply` | on demand (the service does it) | phone, as root: start the thread, verify it, record where it is |
 | `test_hotpatch_apply.py` | after changes | PC; `hotpatch-apply` against a simulated modem |
+| `cave/FindCaveAll.java`, `cave/verify_cave.py` | once per firmware, offline | Ghidra headless on the analyzed image; objdump on the raw image |
 | `entry.c` | source | DSP: the worker thread, linked at the cave |
 | `stub.c` | source | DSP: the FTM handler body that starts the thread |
 | `trampoline.c` | source | DSP: the same, run by the `rf_sandbox` task (development) |
@@ -48,7 +49,7 @@ but has not been run on a phone: it needs a dead-code window of that image
 # stock image: SPLIT = the copy of the phone's modem.mdt + modem.bNN (taken from the phone),
 #              REF = any build of the same SDK that has a symbol table
 hotpatch/build-manifest.sh --split SPLIT --ref REF.elf \
-    --set ftm_common_get_aclr=0xC09912AC --set slot2=0xc0f25c38 --set slot3=0xc12d9d08 \
+    --set ftm_common_get_aclr=0xC10BCBD8 --set slot2=0xc0f25c38 --set slot3=0xc12d9d08 \
     --set slot4=0xc0f5e390 --set slot5=0xc14698c0 --out build/stock
 # a build of our own: sdr/build.sh does this step when HOTPATCH_CAVE is set
 
@@ -64,7 +65,14 @@ sudo hotpatch-apply --dry-run      # says what it would do, writes nothing
 
 The `--set` values for the stock image are the ones verified on 2026-11-28/29
 (section [Verification](#verification)); another stock build (another
-phone, another version) has other addresses and needs its own analysis.
+phone, another version) has other addresses and needs its own analysis. For
+our build of 2026-11-23, copied from the phone as a split (no ELF of it
+survives), the same command with `--ref` on two other builds of ours
+resolves nine slots by signature and anchors; the tenth is the twin routine
+(`calc_pll_programming`, two byte-identical copies): `--set slot3=0xc1fa02d4`,
+the copy of the class without v100, found through its three callers
+(`tune_prx_pll`, `tune_tx_pll`, `tune_stg_pll`) and the cluster layout of the
+reference build.
 
 ## How it works
 
@@ -82,16 +90,46 @@ images. What it does not resolve is given with `--set` (below, and
 `qurt_sysclock_get_hw_ticks` on the stock image: found in Ghidra).
 
 **The cave.** The thread's entry and the programs' scratch area are written
-into **dead code** of the image: a function with no callers, no references to
-its entry and no references into its body (checked in Ghidra: every xref, and
-that no 32-bit word in the image points into the window), at least 3 KiB long.
-The entry goes to `cave+0` (its budget is 1 KiB), the scratch - 2 KiB that
-`CALL_FN` may run - to `cave+0x400`. There is no byte signature for "unused",
-so the cave is never resolved: `--set ftm_common_get_aclr=0xVA` carries it,
-and the resolver only checks that the window lies inside an executable region.
-On the stock image: `0xC09912AC`, 8288 B of unreachable code, scratch at
-`0xC09916AC`. **A wrong cave (a live function) crashes the modem** - restart
-it and pick another; nothing persistent changes.
+into **dead code** of the image: a function with no callers and no references
+into its body, at least 3 KiB long. The entry goes to `cave+0` (its budget is
+1 KiB), the scratch - 2 KiB that `CALL_FN` may run - to `cave+0x400`. There is
+no byte signature for "unused", so the cave is never resolved:
+`--set ftm_common_get_aclr=0xVA` carries it, and the resolver only checks that
+the window lies inside an executable region. **A wrong cave (a live function)
+crashes the modem** - restart it and pick another; nothing persistent changes.
+
+Finding one is two steps, for every new image (`cave/`):
+
+1. `cave/FindCaveAll.java` on the analyzed image (Ghidra headless with the
+   Hexagon module, about an hour for 27 MB of code; recombine the split first -
+   every `modem.bNN` at its program header's offset - and import with
+   `-processor Hexagon:LE:32:default -cspec default`). It lists, per executable
+   block, the functions without callers and without references into their body
+   (`UNCALLED`) and the gaps no function covers (`GAP`); prefer an `UNCALLED`
+   whole function in the main code segment.
+2. `cave/verify_cave.py` on the raw image, the cross-check with objdump: no
+   call or jump, no `##imm` constant, no pointer word may refer into the
+   window. Take a `NOT SAFE` seriously even when the references come from
+   addresses Ghidra left undefined: on the stock image the analysis covers the
+   code poorly (giant bogus functions, large undefined areas), and the first
+   cave, `0xC09912AC`, passed Ghidra ("uncalled, no references") but had four
+   jumps into it from such an area - live code. The thread ran in it for two
+   days of test-mode streams without harm, and the modem took an exception
+   about 40 s after every boot and after every ModemManager restart (the code
+   is reached in normal operation, not in the test mode; a GPS/WLS routine by
+   its size and neighbours). The kernel's crash recovery then hit an oops in
+   the audio/SMD unregister path and left the remoteproc's lock held: no
+   restart of the modem was possible until the phone was rebooted.
+
+Known caves (both run live):
+
+| image | fingerprint | cave | what it is |
+|---|---|---|---|
+| stock, Wileyfox Swift | `ad752b85c6a83edc` | `0xC10BCBD8`, 5028 B | `rmnet_sm_init`, never called; scratch `0xC10BCFD8`; no reference by either method. (`0xC09912AC` before: live code - see above) |
+| our build of 2026-11-23 (the phone's custom image) | `f4b7ad5d2f10cc5e` | `0xc0e85ae4`, 4156 B | `qmi_pbm_if_write_record`, never called; scratch `0xc0e85ee4`; no reference at all |
+
+An image whose dead code comes in two pieces can take the scratch elsewhere
+(`--set scratch=0xVA`, 2 KiB of dead code): the resolver checks both windows.
 
 **The region.** Nothing the thread needs comes from the modem's heap and
 nothing is written to IMEM (the stock DSP cannot). The AP reserves 8 MiB above
@@ -104,8 +142,9 @@ rwx; IAT slot 9) and keeps everything there:
 ```
 region + 0x000  discovery header  { u64 magic "HWAVDIS1", u32 ctrl_va, u32 scratch_va, u32 version, pad }
         + 0x020  control block    (the rf_sandbox protocol, magic 'RDBX')
-        + 0x050  alive counter    (moves every ~4 ms while the thread is idle)
-        + 0x100000 (ring_off)  the sample stream's DMA ring (sdrd places it there; 1 MiB)
+        + 0x050  alive counter    (moves every ~4 ms while commands flow, every ~50 ms when idle)
+        + 0x10000 top of the thread's own stack (grows down towards +0; the stub's heap block only gets it here)
+        + 0x100000 (ring_off)  the sample stream's DMA ring (sdrd places it there; 3 MiB, to the end of the mapping)
 ```
 
 A second `qurt_mapping_create` call always fails (rc 2, whatever the VA
@@ -126,10 +165,17 @@ and runs a `CALL_FN` round trip with a 12-byte test program.
 
 **The worker thread** (`entry.c`). Same protocol as the `rf_sandbox` task:
 `seq`/`ack`, `cmd` 29 = `CALL_FN` of a function inside the scratch with three
-arguments, result in `result`. The loop runs `qurt_mem_cache_cleaninvall()`
-before each command, executes the program and acks. It holds no
+arguments, result in `result`. The loop sleeps between looks at the control
+block (`qurt_timer_sleep`, 4 ms while commands flow, 50 ms after a second
+without one) instead of spinning, so the DSP can idle; when a command arrives
+it runs `qurt_mem_cache_cleaninvall()` (the program the AP wrote into the
+scratch must not be served from a stale instruction-cache line), executes
+the program and acks. The thread runs on its own stack inside the region,
+not on the block the stub asked the modem heap for. It holds no
 build-dependent address: every firmware function is resolved with `--defsym`
-at link time, every other address comes from the manifest through `-D`.
+at link time (`qurt_thread_create`, `modem_mem_alloc`, `qurt_timer_sleep`,
+`qurt_mem_cache_cleaninvall`), every other address comes from the manifest
+through `-D`.
 
 **The Import Address Table.** The DSP programs of `sdr/dsp/` call firmware
 functions through ten words of IMEM, `0x08600F54..0x08600F7C`, which
@@ -214,19 +260,19 @@ checks the size on the phone.
 
 ## Verification
 
-Live on the stock image (Wileyfox Swift, 2026-11-27 .. 29):
+Live on the stock image (Wileyfox Swift, 2026-11-27 .. 29, before the unification):
 
-- deploy (entry at `0xC09912AC`, stub at `0xC0F94940`, live bytes matching),
-  trigger, thread up, header at `0x94000000`, control block at `0x94000020`,
-  `CALL_FN` round trip `0x5A5A`; the single identity mapping with cache
-  attribute 6 (`7` was broken); a second mapping fails with rc 2;
+- deploy (stub at `0xC0F94940`, live bytes matching), trigger, thread up,
+  header at `0x94000000`, control block at `0x94000020`, `CALL_FN` round trip
+  `0x5A5A`; the single identity mapping with cache attribute 6 (`7` was
+  broken); a second mapping fails with rc 2;
 - the stream on that thread (`sdrd`): 7.65 and 14.29 MS/s measured on a band 8
-  channel, 1 MiB ring inside the mapping; band widening, free tuning and the
-  firmware's PLL routine through IAT slots 2, 3, 4 (the runs of 2026-11-29). On a
-  band 3 channel the stream ran at 18 MS/s while 7.68 was programmed: the
-  firmware leaves the sample-rate chain in another state there, and `sdrd` now
-  programs it from the table at every START (`sdr/tests/rate_test.py`) - that
-  fix has not been run on the phone yet.
+  channel, the ring inside the mapping; band widening, free tuning and the
+  firmware's PLL routine through IAT slots 2, 3, 4 (the runs of 2026-11-29,
+  before the unification). On a band 3 channel the stream then ran at 18 MS/s
+  while 7.68 was programmed: the firmware leaves the sample-rate chain in
+  another state, and `sdrd` now programs it from the table at every START
+  (`sdr/tests/rate_test.py`).
 
 Offline, on the stock split (`firmware_split`, fingerprint `ad752b85c6a83edc`):
 `build-manifest.sh` reproduces the deployed modules byte for byte
@@ -236,8 +282,31 @@ Offline, on the stock split (`firmware_split`, fingerprint `ad752b85c6a83edc`):
 and thread: manifest selection, the alive check (idle, inside a program, dead,
 a stale state file), the FTM launch end to end, `--via-sandbox` (31 checks).
 
-Not tested on a phone: the unified `hotpatch-apply` itself (its predecessor
-with the OEM code paths ran there; the stock-firmware path is the same logic),
-`--via-sandbox`, and the whole custom-build route. For a custom build the
-dead-code window has to be found first ([the cave](#the-cave)); the spare
-mapping slot was free on the one custom build that was tried (2026-11-28).
+Live, both firmwares, with the unified code (2026-11-29, evening): the FTM
+launch on stock by the new `hotpatch-apply` (restart, deploy, `CALL_FN`
+0x5A5A, state file); the service's `ExecStartPre` finding it running; streams
+at 7.68 MS/s (7.681 measured, 6002 records/s) on band 3 and band 8 channels
+and at 14.4 MS/s (14.399 measured); `hotpatch-apply --check` during a stream
+says running and no longer restarts the modem; after an out-of-band modem
+restart the next START brings the thread up by itself; the manifest selection
+with both manifests installed is unambiguous; `sdrd` switched the phone from
+custom to stock and from stock to custom at START when its setting said so
+(one restart each, `--no-restart` right after the switch), launching the
+thread on the custom image through its cave; `--via-sandbox` on the custom
+image started the thread without any restart (the `rf_sandbox` task ran the
+trampoline), and the stream ran on that thread too (band 8, 14.4 MS/s).
+
+The sample-rate fix (the chain programmed from the table at every START) is
+confirmed by the "measured sample rate" lines above; the earlier 18 MS/s on a
+band 3 channel has not reappeared, but the state that caused it was never
+reproduced on purpose, so the proof is: every measurement lands on the
+programmed rate.
+
+Live, 2026-11-30, after the cave change (stock cave `0xC10BCBD8`) and with
+the sleeping thread: two boots with the thread started by the service before
+the session began - 0 modem exceptions where every boot before had one
+(3 of 3 boots); ModemManager restarted twice with the thread alive - 0
+exceptions (4 of 4 crashes before); streams on stock at 7.68 and 14.4 MS/s
+with the 3 MiB ring; the switch stock -> custom and back through sdrd with
+the thread launched on both; `--via-sandbox` on custom with the new entry
+(14.400 MS/s measured on a band 8 channel).
