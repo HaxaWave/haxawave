@@ -2,9 +2,9 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* DSP program: copies the sample ring of narrowband writer 0 into records in DDR using the modem's DMA engine.
  *
- * fn(log) -- `log` is the DSP virtual address of the control block (see below); the block's allocation also
- * carries the ring and, at its end, the stack of this program. The program runs until the stop word is set
- * or the requested number of records has been copied.
+ * fn(log, block_bytes) -- `log` is the DSP virtual address of the control block (see below); the block also
+ * carries the output ring and, at its end, the stack of this program. block_bytes is its size (0: the default
+ * STACK_BYTES). The program runs until the stop word is set or the requested number of records has been copied.
  *
  * How it works
  *   The receiver's narrowband writer fills a ring of 30720 samples in the sample memory pool. The ring is split into
@@ -13,9 +13,12 @@
  *   block is copied to the output ring in DDR with a DMA task of the modem's own driver (up to 6 tasks in flight),
  *   and a record header with a counter and timestamps is written in front of its samples.
  *
- * Build-time constants (compiler options, taken from the firmware image):
- *   -DMC_QTAIL=<addr>  tail counter of the driver's task queue
- *   -DMC_ENQ=<addr>    function that queues one DMA task
+ * Firmware addresses, through the Import Address Table (hotpatch/IAT_DESIGN.md) -- nothing here is linked to a firmware
+ * build. The AP stores the addresses of the running firmware in IMEM; build_blobs.py defines IAT_BASE and the slots
+ * (-D, the #ifndef fallbacks below are only for standalone compilation):
+ *   IAT_MC_QTAIL                      tail counter of the driver's task queue
+ *   IAT_MC_ENQ                        function that queues one DMA task
+ *   IAT_QURT_SYSCLOCK_GET_HW_TICKS    function: the 19.2 MHz tick counter
  *
  * Control block: u32 words at `log`, described below (CB_*, [n] = word index = byte offset / 4).
  * Record (stride = block + 32 bytes): u32 {seq, t_a, t_b, ring block, t_b - t_a, flags (1 discontinuity, 2 late),
@@ -24,7 +27,18 @@
 typedef unsigned           u32;
 typedef unsigned long long u64;
 
-extern u32 qurt_sysclock_get_hw_ticks(void);
+#ifndef IAT_BASE
+#define IAT_BASE 0x08600F54u
+#endif
+#ifndef IAT_QURT_SYSCLOCK_GET_HW_TICKS
+#define IAT_QURT_SYSCLOCK_GET_HW_TICKS 5u
+#endif
+#ifndef IAT_MC_QTAIL
+#define IAT_MC_QTAIL 7u
+#endif
+#ifndef IAT_MC_ENQ
+#define IAT_MC_ENQ 8u
+#endif
 
 /* ---- Control block: byte offsets of the words ------------------------------------------------------------------- */
 enum {
@@ -93,6 +107,17 @@ static inline void wr(u32 a, u32 v)
     __asm__ volatile("memw(%0+#0) = %1" ::"r"(a), "r"(v) : "memory");
 }
 
+/* Firmware addresses: the content of an IAT slot. */
+static inline u32 iat(u32 slot)
+{
+    return rd(IAT_BASE + 4 * slot);
+}
+static u32 qurt_sysclock_get_hw_ticks(void) __attribute__((noinline));
+static u32 qurt_sysclock_get_hw_ticks(void)
+{
+    return ((u32(*)(void))iat(IAT_QURT_SYSCLOCK_GET_HW_TICKS))();
+}
+
 /* Write back and drop the cache line of `a`: the next read comes from memory (the AP writes the control block without
  * going through our cache). */
 #define CLEAN_INVALIDATE(a) __asm__ volatile("dccleaninva(%0)" ::"r"(a) : "memory")
@@ -111,7 +136,7 @@ static inline u32 ticks_to_samples(u32 dt, u32 rate_mul)
 }
 
 /* ---- The copy loop -------------------------------------------------------------------------------------------- */
-static u32 work(u32 cb) __attribute__((noinline, optimize("Os")));
+static u32 work(u32 cb) __attribute__((noinline, used, optimize("Os")));
 static u32 work(u32 cb)
 {
     u32 task[7] __attribute__((aligned(8))); /* one DMA task of the driver (7 words) */
@@ -212,8 +237,8 @@ static u32 work(u32 cb)
 
             /* Copy the complete blocks in batches. */
             while (pending && copied < records_to_copy) {
-                u32 batch = pending, j, tail0 = rd(MC_QTAIL), t_issued[MAX_IN_FLIGHT], t_done[MAX_IN_FLIGHT],
-                    timed_out = 0;
+                u32 batch = pending, j, qtail = iat(IAT_MC_QTAIL), tail0 = rd(qtail), t_issued[MAX_IN_FLIGHT],
+                    t_done[MAX_IN_FLIGHT], timed_out = 0;
                 if (batch > MAX_IN_FLIGHT)
                     batch = MAX_IN_FLIGHT;
                 if (batch > records_to_copy - copied)
@@ -237,9 +262,9 @@ static u32 work(u32 cb)
                     task[5] = out_ring + slot * RECORD_STRIDE + RECORD_HEADER;
                     __asm__ volatile("barrier" ::: "memory");
                     t_issued[j] = qurt_sysclock_get_hw_ticks();
-                    /* indirect call: the target is out of direct range */
+                    /* indirect call: the target comes from the IAT */
                     {
-                        void (*volatile enqueue)(void*) = (void (*)(void*))MC_ENQ;
+                        void (*volatile enqueue)(void*) = (void (*)(void*))iat(IAT_MC_ENQ);
                         enqueue(task);
                     }
                 }
@@ -247,7 +272,7 @@ static u32 work(u32 cb)
                 /* Wait until the driver has taken all the tasks of the batch (its queue tail has moved by j + 1). */
                 for (j = 0; j < batch && !timed_out; j++) {
                     u32 t_wait = qurt_sysclock_get_hw_ticks();
-                    while (((rd(MC_QTAIL) - tail0) & 7u) <= j) {
+                    while (((rd(qtail) - tail0) & 7u) <= j) {
                         if (qurt_sysclock_get_hw_ticks() - t_wait > DMA_TIMEOUT_TICKS) {
                             timed_out = 1;
                             break;
@@ -314,20 +339,23 @@ static u32 work(u32 cb)
     return copied;
 }
 
-/* Entry: switch to a stack at the end of the control block's 3 MiB allocation (the sandbox stack is only 4 KB),
- * then run. */
+/* Entry: switch to a stack at the end of the block (the caller's stack is only 4 KB), then run. The block is `b`
+ * bytes (STACK_BYTES by default); sdrd passes the size of the chunk of the worker thread's region it uses as the
+ * block. The ring must still fit below the stack: the AP sizes OUT_RECORDS accordingly. */
 __attribute__((section(".text.entry"), optimize("Os"))) u32 fn(u32 a, u32 b, u32 c)
 {
+    u32 block_bytes = b ? b : STACK_BYTES;
     register u32 r0v __asm__("r0") = a;
     register u32 r1v __asm__("r1") = b;
     register u32 r2v __asm__("r2") = c;
-    register u32 r3v __asm__("r3") = a + STACK_BYTES - 64u;
-    register u32 r4v __asm__("r4") = (u32)work;
+    register u32 r3v __asm__("r3") = a + block_bytes - 64u;
+    /* a direct call: the code stays position independent (no absolute address of `work`), so the program can be loaded
+     * anywhere */
     /* clang-format off */
-    __asm__ volatile("{ r16 = r29 }\n\t{ r29 = r3 }\n\t{ callr r4 }\n\t{ r29 = r16 }"
+    __asm__ volatile("{ r16 = r29 }\n\t{ r29 = r3 }\n\t{ call %4 }\n\t{ r29 = r16 }"
                      : "+r"(r0v)
-                     : "r"(r1v), "r"(r2v), "r"(r3v), "r"(r4v)
-                     : "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r28", "r31",
+                     : "r"(r1v), "r"(r2v), "r"(r3v), "s"(work)
+                     : "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r28", "r31",
                        "p0", "p1", "p2", "p3", "memory");
     /* clang-format on */
     return r0v;

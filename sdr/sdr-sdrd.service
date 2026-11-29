@@ -5,7 +5,13 @@ Description=SDR sample stream service (modem DSP to TCP)
 After=network.target
 
 [Service]
+# The DSP programs run on the hotpatch worker thread (../hotpatch): hotpatch-apply starts it, restarting the modem
+# first when the FTM hook has to be set again (about 20 s; nothing happens when the thread already runs). The leading
+# "-": when it fails - no manifest for the firmware in memory, the modem offline - sdrd still starts, answers its
+# control port and tries again at the next START, which then says why it cannot stream.
+ExecStartPre=-/usr/local/bin/hotpatch-apply --keep-service
 ExecStart=/usr/lib/sdr/sdrd
+TimeoutStartSec=180
 Restart=on-failure
 RestartSec=2
 

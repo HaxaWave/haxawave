@@ -10,6 +10,10 @@
  *          written by the AP through /dev/mem are seen (AREA_LINES lines of 32 bytes)
  * Returns a bit mask of the events that completed (bit n = event n). Preserves r16-r23.
  *
+ * The firmware function (rflm_ccs_send_common_rf_event) and the flag (rf_ccs_transaction_done) are reached through the
+ * Import Address Table (hotpatch/IAT_DESIGN.md), not through linked addresses: IAT_BASE and the IAT_* slot numbers are
+ * defined by build_blobs.py (hexagon-as --defsym), and the AP stores the addresses for the running firmware.
+ *
  * Time is measured on a free-running 22-bit timer of the modem (STMR_COUNTER), so every difference is taken modulo
  * 2^22 (TICK_MASK). An event is complete when the top 4 bits of its status word (EVENT_STATUS_OFF) are EVENT_DONE.
  *
@@ -62,7 +66,9 @@ Ldly:                                 /* wait until `delay` ticks have passed */
   { if (p0) jump Ldly }
   { r0 = r20                          /* send the event: (event address, available length) */
     r1 = memw(r16+#4) }
-  { call rflm_ccs_send_common_rf_event }
+  { r28 = ##(IAT_BASE + 4*IAT_RFLM_CCS_SEND_COMMON_RF_EVENT) }
+  { r28 = memw(r28+#0) }              /* the firmware function, through the IAT */
+  { callr r28 }
   { r23 = memw(r19+#0) }
   { r23 = and(r23, ##TICK_MASK)
     r7 = ##EVENT_TIMEOUT }
@@ -93,9 +99,10 @@ Lfl:                                  /* EVENT_GAP ticks before the next event *
   { r6 = ##EVENT_GAP }
   { p0 = cmp.gtu(r5, r6) }
   { if (!p0) jump Lfl }
-  { r3 = ##rf_ccs_transaction_done }  /* clear the firmware's "transaction done" flag: a stale 1 would break the */
-  { r4 = #0 }                         /* next RF-chip write of the firmware */
-  { memb(r3+#0) = r4 }
+  { r3 = ##(IAT_BASE + 4*IAT_RF_CCS_TRANSACTION_DONE) }
+  { r3 = memw(r3+#0) }                /* the flag's address, through the IAT */
+  { r4 = #0 }                         /* clear the firmware's "transaction done" flag: a stale 1 would break the */
+  { memb(r3+#0) = r4 }                /* next RF-chip write of the firmware */
   { r5 = memw(r20+#EVENT_STATUS_OFF) }   /* store the event's status in the table entry */
   { memw(r16+#12) = r5 }
   { r16 = add(r16, #16)
