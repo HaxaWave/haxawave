@@ -15,7 +15,7 @@ apt-get install -y -qq patch gcc-aarch64-linux-gnu make bc flex bison libssl-dev
     xz-utils zstd perl cpio kmod device-tree-compiler llvm >/dev/null
 cd /work/src
 # the boards whose device trees are built and shipped (the names of the files in arch/arm64/boot/dts/qcom)
-DTBS=${DTBS:-msm8916-longcheer-l8150}
+DTBS=${DTBS:-msm8916-lg-c50 msm8916-longcheer-l8150}
 RELEASE_SUFFIX=${RELEASE_SUFFIX:--msm8916-haxawave}
 
 echo "== patches"
@@ -29,8 +29,8 @@ open('/work/Image.base', 'wb').write(zlib.decompressobj(31).decompress(d))
 PY
 bash scripts/extract-ikconfig /work/Image.base > /work/config.base
 cp /work/config.base .config
-# the changes: /dev/mem readable and writable (patch 0002), our release name, suspend to RAM (the Nura kernel has none),
-# the MSM8916 interconnect driver (the display's bandwidth vote, patch 0006), and no BTF: nothing here
+# the changes: /dev/mem readable and writable (patch 0002), our release name, suspend to RAM (the Nura kernel has none; the LG Leon
+# sleeps and wakes with it), the MSM8916 interconnect driver (the display's bandwidth vote, patch 0006), and no BTF: nothing here
 # uses eBPF, and BTF of a module has to match the kernel's. CFI (clang only) and LTO leave with the compiler: the configuration is
 # regenerated for gcc by olddefconfig.
 scripts/config --file .config -d STRICT_DEVMEM -d IO_STRICT_DEVMEM -e DEVMEM
@@ -62,9 +62,16 @@ rm -rf /work/out/stage
 make modules_install INSTALL_MOD_PATH=/work/out/stage INSTALL_MOD_STRIP=1 > /work/out/modules_install.log 2>&1 \
   || { tail -20 /work/out/modules_install.log; exit 1; }
 
+echo "== out-of-tree modules (-> extra/)"
+for m in /work/modules/*/; do
+  n=$(basename "$m")
+  make -j"$J" $B M="$m" modules > "/work/out/module_$n.log" 2>&1 || { echo "== BUILD FAILED ($n)"; tail -20 "/work/out/module_$n.log"; exit 1; }
+  make M="$m" modules_install INSTALL_MOD_PATH=/work/out/stage INSTALL_MOD_STRIP=1 INSTALL_MOD_DIR=extra >> "/work/out/module_$n.log" 2>&1 \
+    || { tail -20 "/work/out/module_$n.log"; exit 1; }
+done
 echo "modules: $(find /work/out/stage -name '*.ko*' | wc -l) in /lib/modules/$REL"
 ( cd /work/out/stage/lib/modules && tar -czf /work/out/modules-"$REL".tar.gz "$REL" )
-for f in kernel/drivers/gpu/drm/msm/msm.ko.zst kernel/drivers/net/wwan/rpmsg_wwan_ctrl.ko.zst; do
+for f in kernel/drivers/gpu/drm/msm/msm.ko.zst kernel/drivers/net/wwan/rpmsg_wwan_ctrl.ko.zst extra/lm3632_bl.ko.zst; do
   echo "vermagic $f: $(modinfo -F vermagic /work/out/stage/lib/modules/$REL/$f)"
 done
 ( cd /work/out && sha256sum vmlinuz modules-"$REL".tar.gz *.dtb kernelrelease config.final > SHA256SUMS )

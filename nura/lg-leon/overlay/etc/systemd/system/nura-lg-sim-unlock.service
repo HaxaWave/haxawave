@@ -1,0 +1,10 @@
+[Unit]
+Description=Nura: the SIM lock of the LG Leon taken off (the modem image is made and selected; the modem starts from it at the next boot)
+ConditionFirmware=device-tree-compatible(lg,c50)
+After=nura-board.service msm-firmware-loader.service
+Wants=msm-firmware-loader.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/qcom-sdr-lg-sim-unlock unlock -y
+RemainAfterExit=yes

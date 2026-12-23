@@ -1,0 +1,19 @@
+#!/bin/sh
+# reboot-to-android - boot the factory Android instead of Nura (LG Leon: lk2nd in recovery + the misc flag).
+# Clears the "boot-recovery" flag: the first 2048 bytes of the misc partition. The rest of misc (LG's own
+# data from 0x800) is not touched. Without the flag the aboot boots Android from `boot`.
+# Android restores its factory `recovery` at its own boot, so lk2nd is gone until it is written again
+# (nura/lg-leon/android/back_to_nura.sh, from Download Mode).
+set -e
+DEV=/dev/disk/by-partlabel/misc
+if [ "$(id -u)" != 0 ]; then exec sudo sh "$0" "$@"; fi
+# only the LG Leon: the flag lives in ITS misc partition (a card is moved between phones)
+tr '\0' ' ' < /proc/device-tree/compatible | grep -q 'lg,c50' || { echo "this is not the LG Leon: nothing done"; exit 1; }
+[ -b "$DEV" ] || { echo "$DEV not found: is this the LG Leon?"; exit 1; }
+[ "$(blockdev --getsize64 "$DEV")" = 16777216 ] || { echo "$DEV has an unexpected size"; exit 1; }
+echo "clearing the recovery flag in $DEV (first 2048 bytes)"
+dd if=/dev/zero of="$DEV" bs=512 count=4 conv=fsync status=none
+left=$(dd if="$DEV" bs=512 count=4 status=none | tr -d '\000' | wc -c)
+if [ "$left" != 0 ]; then echo "the first 2048 bytes of misc still hold data ($left B) - not rebooting"; exit 1; fi
+echo "flag cleared; rebooting into Android"
+systemctl reboot

@@ -1,0 +1,73 @@
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-2.0-only
+# Patch against the Linux kernel (msm8916-mainline), a derivative work of the kernel: GPL-2.0-only.
+# drm/msm/mdp5: program the VBIF QoS (real-time priority 2 for the display pipes) at every MDP power-up, when the
+# device tree has a "vbif_phys" region. Without it the GPU starves the display fetches (vertical stripes while the
+# GPU renders). Inert on boards whose device tree has no such region.
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
+@@ -246,6 +246,34 @@
+ 	return 0;
+ }
+ 
++/*
++ * VBIF QoS (LG Leon / MSM8916): mainline mdp5 does not program the VBIF QoS remapper, which the downstream driver
++ * sets from "qcom,mdss-vbif-qos-rt-setting = <2 2 2 2>". Without it the display pipes keep the reset (identity) priority
++ * map and the GPU can starve MDP fetches: vertical corruption on the panel whenever the GPU renders (e.g. phoc GLES).
++ * The block is in the MDSS power domain, so the values are lost on every runtime suspend: program them in mdp5_enable().
++ * Optional: only when the DT provides the "vbif_phys" region.
++ */
++#define VBIF_QOS_REMAP_BASE	0x020
++#define VBIF_QOS_REMAP_ENTRIES	4
++static void mdp5_vbif_qos_setup(struct mdp5_kms *mdp5_kms)
++{
++	static const u8 xin_ids[] = { 0, 1, 2, 5 };	/* VIG0, RGB0, DMA0, RGB1 (MSM8916 downstream DT) */
++	int i, j;
++
++	if (!mdp5_kms->vbif)
++		return;
++
++	for (i = 0; i < VBIF_QOS_REMAP_ENTRIES; i++) {
++		u32 v = readl(mdp5_kms->vbif + VBIF_QOS_REMAP_BASE + i * 4);
++
++		for (j = 0; j < ARRAY_SIZE(xin_ids); j++) {
++			v &= ~(0x3 << (xin_ids[j] * 2));
++			v |= 0x2 << (xin_ids[j] * 2);	/* real-time priority 2 */
++		}
++		writel(v, mdp5_kms->vbif + VBIF_QOS_REMAP_BASE + i * 4);
++	}
++}
++
+ static int mdp5_enable(struct mdp5_kms *mdp5_kms)
+ {
+ 	DBG("");
+@@ -259,6 +287,8 @@
+ 	clk_prepare_enable(mdp5_kms->tbu_clk);
+ 	clk_prepare_enable(mdp5_kms->tbu_rt_clk);
+ 
++	mdp5_vbif_qos_setup(mdp5_kms);
++
+ 	return 0;
+ }
+ 
+@@ -836,6 +866,10 @@
+ 	if (IS_ERR(mdp5_kms->mmio))
+ 		return PTR_ERR(mdp5_kms->mmio);
+ 
++	mdp5_kms->vbif = msm_ioremap_quiet(pdev, "vbif_phys");
++	if (IS_ERR(mdp5_kms->vbif))
++		mdp5_kms->vbif = NULL;
++
+ 	/* mandatory clocks: */
+ 	ret = get_clk(pdev, &mdp5_kms->axi_clk, "bus", true);
+ 	if (ret)
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
+@@ -47,6 +47,7 @@
+ 
+ 	/* io/register spaces: */
+ 	void __iomem *mmio;
++	void __iomem *vbif;	/* optional "vbif_phys" (MSM8916: 0x1ac8000), QoS */
+ 
+ 	struct clk *axi_clk;
+ 	struct clk *ahb_clk;

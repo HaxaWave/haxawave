@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-2.0-only
+# Patch against the Linux kernel (msm8916-mainline), a derivative work of the kernel: GPL-2.0-only.
+# Enables the modem on LG Leon LTE (msm8916-lg-c50) and grows the mpss region to 96 MiB so that
+# the SDR DSP worker thread (haxawave hotpatch) has its 8 MiB window (0x8c000000..0x8c800000).
+--- a/arch/arm64/boot/dts/qcom/msm8916-lg-c50.dts
++++ b/arch/arm64/boot/dts/qcom/msm8916-lg-c50.dts
+@@ -3,6 +3,7 @@
+ /dts-v1/;
+ 
+ #include "msm8916-pm8916.dtsi"
++#include "msm8916-modem-qdsp6.dtsi"
+ 
+ #include <dt-bindings/gpio/gpio.h>
+ 
+@@ -168,3 +169,13 @@
+ 		bias-pull-down;
+ 	};
+ };
++
++&mpss_mem {
++	/*
++	 * 96 MiB instead of 74 MiB: the mpss firmware fits in the lower
++	 * 88 MiB, and the SDR's DSP worker thread (haxawave hotpatch) keeps
++	 * its control block and sample ring in the 8 MiB above them
++	 * (0x8c000000..0x8c800000), which no firmware image uses.
++	 */
++	reg = <0x0 0x86800000 0x0 0x6000000>;
++};

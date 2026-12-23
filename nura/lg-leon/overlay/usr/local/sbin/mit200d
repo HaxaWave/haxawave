@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-3.0-only
+# mit200d - the touchscreen daemon of the Melfas MIT200 (LG Leon, H340n) for Nura: reads the chip over i2c-dev (READ ONLY) and exposes
+# it as an input device /dev/input/eventN through uinput (multi-touch type B), so libinput / Phosh / Weston see an ordinary touchscreen.
+# The sequence is the one of LG's driver (lge_ts_melfas.c): the supply (L16 1.8 V + GPIO9) is in the device tree; here: INT with a pull-up
+# BEFORE the reset, RESET low -> high, wait. Register addressing: {0x10, reg} (MIT_REGH_CMD), exception 0xC2: {0x00, reg}. Registers: 0x0F size,
+# 0x10 events (8 B per finger: b0 = id(1..10)|0x10 palm|0x40 key|0x80 touch; b1 = xhi|yhi<<4; b2 xlo; b3 ylo; b4 width; b5 pressure).
+# NOTHING is written to the chip's registers. Needs: /dev/i2c-0 (i2c-dev), /dev/gpiochip0, /dev/uinput, root.
+# Control channel: echo swipe-up > /run/mit200d.ctl (a virtual swipe up from the bottom edge), echo reset > /run/mit200d.ctl
+# (a reset of the chip; mit200d-resume.service does it after every resume from suspend: afterwards the chip answers on I2C but no
+# longer signals touches). Usage: mit200d [--debug]
+import ctypes, fcntl, os, select, signal, struct, sys, time
+
+DEBUG = '--debug' in sys.argv
+ADDR = 0x34
+TOUCH_CTRL = '78b9000.i2c'      # blsp_i2c5 - the number of /dev/i2c-N depends on the device tree, so the bus is found by the name of its controller
+
+def find_bus():
+    import glob
+    for d in sorted(glob.glob('/sys/bus/i2c/devices/i2c-*')):
+        try:
+            if os.path.basename(os.path.realpath(d + '/device')) == TOUCH_CTRL or \
+               os.path.basename(os.path.dirname(os.path.realpath(d))) == TOUCH_CTRL:
+                return '/dev/' + os.path.basename(d)
+        except OSError:
+            pass
+    return '/dev/i2c-0'
+
+BUS = find_bus()
+W, H = 480, 854
+
+def log(*a):
+    print(*a, flush=True)
+
+# ---------- GPIO (chardev v2) ----------
+def ioc(d, t, nr, sz): return (d << 30) | (sz << 16) | (t << 8) | nr
+GET_LINE = ioc(3, 0xB4, 0x07, 592); GET_VALUES = ioc(3, 0xB4, 0x0E, 16); SET_VALUES = ioc(3, 0xB4, 0x0F, 16)
+IN, OUT, EDGE_FALL, PU = 4, 8, 1 << 5, 1 << 8
+chip = os.open('/dev/gpiochip0', os.O_RDWR)
+
+def request(offsets, flags, initial=0):
+    buf = bytearray(592)
+    for i, o in enumerate(offsets): struct.pack_into('<I', buf, i * 4, o)
+    buf[256:264] = b'mit200d\0'
+    struct.pack_into('<Q', buf, 288, flags)
+    if flags & OUT:
+        struct.pack_into('<I', buf, 288 + 8, 1)
+        struct.pack_into('<IIQQ', buf, 288 + 8 + 4 + 20, 2, 0, initial, (1 << len(offsets)) - 1)
+    struct.pack_into('<I', buf, 288 + 272, len(offsets))
+    fcntl.ioctl(chip, GET_LINE, buf)
+    return struct.unpack_from('<i', buf, 592 - 4)[0]
+
+def gget(fd):
+    b = bytearray(struct.pack('<QQ', 0, 1)); fcntl.ioctl(fd, GET_VALUES, b); return struct.unpack('<QQ', b)[0] & 1
+def gset(fd, v): fcntl.ioctl(fd, SET_VALUES, bytearray(struct.pack('<QQ', v, 1)))
+
+# ---------- I2C ----------
+class Msg(ctypes.Structure):
+    _fields_ = [('addr', ctypes.c_uint16), ('flags', ctypes.c_uint16), ('len', ctypes.c_uint16), ('buf', ctypes.c_void_p)]
+class Rdwr(ctypes.Structure):
+    _fields_ = [('msgs', ctypes.POINTER(Msg)), ('nmsgs', ctypes.c_uint32)]
+
+i2c = os.open(BUS, os.O_RDWR)
+def read_reg(reg, n):
+    w = (ctypes.c_ubyte * 2)(0x00 if reg == 0xC2 else 0x10, reg); r = (ctypes.c_ubyte * n)()
+    msgs = (Msg * 2)(Msg(ADDR, 0, 2, ctypes.cast(w, ctypes.c_void_p)), Msg(ADDR, 1, n, ctypes.cast(r, ctypes.c_void_p)))
+    fcntl.ioctl(i2c, 0x0707, Rdwr(msgs, 2))
+    return bytes(r)
+
+# ---------- uinput ----------
+EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
+ABS_MT_SLOT, ABS_MT_TOUCH_MAJOR, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID, ABS_MT_PRESSURE = 0x2F, 0x30, 0x35, 0x36, 0x39, 0x3A
+BTN_TOUCH = 0x14A
+ui = os.open('/dev/uinput', os.O_RDWR)
+def uioctl(req, arg): fcntl.ioctl(ui, req, arg)
+uioctl(0x40045564, EV_KEY); uioctl(0x40045564, EV_ABS); uioctl(0x40045564, EV_SYN)    # UI_SET_EVBIT
+uioctl(0x40045565, BTN_TOUCH)                                                          # UI_SET_KEYBIT
+uioctl(0x4004556E, 1)                                                                  # UI_SET_PROPBIT INPUT_PROP_DIRECT
+def absset(code, mn, mx, res=0):
+    uioctl(0x40045567, code)                                                           # UI_SET_ABSBIT
+    uioctl(0x401C5504, struct.pack('<HHiiiiii', code, 0, 0, mn, mx, 0, 0, res)[:28])  # UI_ABS_SETUP
+absset(ABS_MT_SLOT, 0, 9); absset(ABS_MT_TRACKING_ID, 0, 65535)
+absset(ABS_MT_POSITION_X, 0, W - 1, 9); absset(ABS_MT_POSITION_Y, 0, H - 1, 9)         # ~9 units/mm (panel 55x99 mm)
+absset(ABS_MT_TOUCH_MAJOR, 0, 30); absset(ABS_MT_PRESSURE, 0, 255)
+uioctl(0x405C5503, struct.pack('<HHHH80sI', 0x18, 0x13C5, 0x0200, 1, b'LGE MIT200 Touchscreen', 0))   # UI_DEV_SETUP
+uioctl(0x5501, 0)                                                                      # UI_DEV_CREATE
+
+def emit(typ, code, val): os.write(ui, struct.pack('<qqHHi', 0, 0, typ, code, val))
+def syn(): emit(EV_SYN, 0, 0)
+
+def cleanup(*_):
+    try: uioctl(0x5502, 0)                                                             # UI_DEV_DESTROY
+    finally:
+        log('mit200d: end'); os._exit(0)
+signal.signal(signal.SIGTERM, cleanup); signal.signal(signal.SIGINT, cleanup)
+
+# ---------- the chip ----------
+intr = request([13], IN | PU | EDGE_FALL)
+rst = request([12], OUT, 0); time.sleep(0.05); gset(rst, 1); time.sleep(0.3)
+prod = read_reg(0xE0, 16).split(b'\0')[0]; ver = read_reg(0xC2, 2)
+log(f'mit200d: chip {prod.decode("ascii", "replace")} v{ver[0]}.{ver[1]:02d}, input device created')
+if not prod.startswith(b'L0M45'):
+    log('mit200d: ERROR: unexpected product code (supply / reset?)'); cleanup()
+
+slot_tid = {}          # slot (finger id) -> tracking id
+next_tid = [1]
+
+def handle(data):
+    changed = False
+    for i in range(0, len(data) - 7, 8):
+        b = data[i:i + 8]; t = b[0] & 0x0F
+        if not (1 <= t <= 10) or (b[0] & 0x40):
+            if DEBUG and t == 0x0F: log(f'event 0xF: {b[:3].hex()}')
+            continue
+        slot = t - 1
+        pressed = bool(b[0] & 0x80)
+        x = b[2] | ((b[1] & 0x0F) << 8); y = b[3] | ((b[1] & 0xF0) << 4)
+        x = min(x, W - 1); y = min(y, H - 1)
+        emit(EV_ABS, ABS_MT_SLOT, slot)
+        if pressed:
+            if slot not in slot_tid:
+                slot_tid[slot] = next_tid[0]; next_tid[0] = next_tid[0] % 65000 + 1
+                emit(EV_ABS, ABS_MT_TRACKING_ID, slot_tid[slot])
+            emit(EV_ABS, ABS_MT_POSITION_X, x); emit(EV_ABS, ABS_MT_POSITION_Y, y)
+            emit(EV_ABS, ABS_MT_TOUCH_MAJOR, min(b[4], 30)); emit(EV_ABS, ABS_MT_PRESSURE, b[5])
+        elif slot in slot_tid:
+            emit(EV_ABS, ABS_MT_TRACKING_ID, -1); del slot_tid[slot]
+        if DEBUG: log(f'slot={slot} {"DOWN" if pressed else "up"} x={x} y={y}')
+        changed = True
+    if changed:
+        emit(EV_KEY, BTN_TOUCH, 1 if slot_tid else 0)
+        syn()
+
+def chip_ok():
+    try:
+        return bool(read_reg(0x0F, 1))
+    except OSError:
+        return True            # register read can legitimately return 0 when no packet; only errors are fatal below
+
+def chip_readable():
+    try:
+        read_reg(0xE0, 4); return True
+    except OSError:
+        return False
+
+def chip_reset():
+    log('mit200d: the chip does not answer - reset (GPIO12)')
+    gset(rst, 0); time.sleep(0.05); gset(rst, 1); time.sleep(0.4)
+    ok = chip_readable()
+    log('mit200d: after the reset: ' + ('OK' if ok else 'STILL NO ANSWER'))
+    return ok
+
+last_ok = time.time(); low_since = None; bad = 0
+# the control channel: echo swipe-up > /run/mit200d.ctl -> a virtual swipe up from the bottom edge (unlocks Phosh after an autologin);
+# echo reset > /run/mit200d.ctl -> a reset of the chip
+CTL = '/run/mit200d.ctl'
+try: os.unlink(CTL)
+except OSError: pass
+os.mkfifo(CTL, 0o600)
+ctl_r = os.open(CTL, os.O_RDONLY | os.O_NONBLOCK)
+ctl_w = os.open(CTL, os.O_WRONLY | os.O_NONBLOCK)      # a dummy writer: without it poll() reports POLLHUP all the time
+
+def synth_swipe_up():
+    sl = 8                                              # a high number, so as not to collide with real fingers
+    tid = next_tid[0]; next_tid[0] = next_tid[0] % 65000 + 1
+    emit(EV_ABS, ABS_MT_SLOT, sl); emit(EV_ABS, ABS_MT_TRACKING_ID, tid)
+    emit(EV_ABS, ABS_MT_POSITION_X, 240); emit(EV_ABS, ABS_MT_POSITION_Y, 845)
+    emit(EV_ABS, ABS_MT_TOUCH_MAJOR, 6); emit(EV_ABS, ABS_MT_PRESSURE, 120); emit(EV_KEY, BTN_TOUCH, 1); syn()
+    for i in range(1, 26):
+        emit(EV_ABS, ABS_MT_SLOT, sl); emit(EV_ABS, ABS_MT_POSITION_Y, 845 - i * 27); syn(); time.sleep(0.02)
+    emit(EV_ABS, ABS_MT_SLOT, sl); emit(EV_ABS, ABS_MT_TRACKING_ID, -1); emit(EV_KEY, BTN_TOUCH, 0); syn()
+    log('mit200d: the control swipe was made')
+
+poll = select.poll(); poll.register(intr, select.POLLIN); poll.register(ctl_r, select.POLLIN)
+while True:
+    for fd, _ in poll.poll(1000):                # wakes on an edge of INT, on a command from the FIFO, or every second
+        if fd == intr:
+            try: os.read(intr, 48 * 16)          # drain the edge events
+            except OSError: pass
+        elif fd == ctl_r:
+            try:
+                cmd = os.read(ctl_r, 256)
+                if b'swipe-up' in cmd: synth_swipe_up()
+                if b'reset' in cmd: chip_reset(); last_ok = time.time(); low_since = None
+            except OSError: pass
+    n = 0; got = False
+    while gget(intr) == 0 and n < 64:            # INT active (low): read the packets
+        n += 1
+        try:
+            sz = read_reg(0x0F, 1)[0]
+            data = read_reg(0x10, sz) if sz else b''
+            last_ok = time.time()
+            if sz: got = True
+        except OSError as e:
+            log('mit200d: read error', e); time.sleep(0.05); break
+        handle(data)
+    # watchdog: the chip hangs (INT stays low without packets) or stopped answering on I2C -> reset
+    now = time.time()
+    if gget(intr) == 0 and not got:              # the chip holds INT low and there are no packets
+        low_since = low_since or now
+    else:
+        low_since = None
+    if (low_since and now - low_since > 3) or not chip_readable():
+        bad += 1
+        if bad > 3:
+            log('mit200d: the chip cannot be recovered, ending (systemd restarts the daemon)'); cleanup()
+        chip_reset(); last_ok = now; low_since = None

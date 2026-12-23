@@ -5,7 +5,7 @@
 #
 # Which firmware the modem starts from. msm-firmware-loader exposes the firmware files in a tmpfs directory of symlinks into the
 # read-only modem partition (stock); this script puts the image from FW_DIR (/etc/qcom-sdr/modem-fw.conf, default
-# /var/lib/qcom-sdr/modem: modem.mdt + modem.bNN, e.g. a build of firmware/) there instead.
+# /var/lib/qcom-sdr/modem: modem.mdt + modem.bNN, e.g. a build of firmware/ or the SIM-unlocked image of the LG Leon) there instead.
 # Only that tmpfs directory is changed; nothing on flash is modified, and a reboot returns to the stock firmware unless
 # qcom-sdr-modem-fw.service is enabled.
 #

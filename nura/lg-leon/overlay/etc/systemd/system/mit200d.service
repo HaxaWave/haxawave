@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-3.0-only
+[Unit]
+Description=LG Leon (Melfas MIT200) touchscreen daemon - reads I2C, exposes /dev/input via uinput
+# the card starts in other phones too: this one only on the LG Leon
+ConditionFirmware=device-tree-compatible(lg,c50)
+After=systemd-modules-load.service systemd-udevd.service nura-board.service
+Wants=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 40); do [ -e /dev/i2c-0 ] && [ -e /dev/uinput ] && [ -e /dev/gpiochip0 ] && exit 0; sleep 0.5; done; exit 1'
+ExecStart=/usr/bin/env python3 /usr/local/sbin/mit200d
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

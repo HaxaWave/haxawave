@@ -1,8 +1,8 @@
 #!/bin/bash
 # SPDX-FileCopyrightText: 2026 Piotr Krysik
 # SPDX-License-Identifier: GPL-3.0-only
-# build_kernel.sh [WORKDIR] - the kernel, ALL its modules, the patched modules of
-# this project and the device tree, from one build (gcc, no CFI, no BTF).
+# build_kernel.sh [WORKDIR] - one kernel for every phone of this repository: the kernel, ALL its modules, the patched
+# modules of this project and the device trees of every board, from one build (gcc, no CFI, no BTF).
 #
 # Why one build: a kernel and its modules must come from the same build. The Nura image of the day carries a clang
 # kernel with CFI and BTF; its modules fail on any other kernel (a trap at the first call through a function pointer).
@@ -13,7 +13,7 @@
 #                   by default read from the kernel package of the Nura mirror (BASE_APK_URL)
 # Patches: nura/kernel/patches/ (every board) and the device patches numbered 0100 and up of nura/*/kernel/patches/
 # (they touch device trees only, so every board's tree is built from one source).
-# Output in WORKDIR/out: vmlinuz (Image.gz), <board>.dtb of every board, modules-<release>.tar.gz ,
+# Output in WORKDIR/out: vmlinuz (Image.gz), <board>.dtb of every board, modules-<release>.tar.gz (kernel/ and extra/),
 # kernelrelease, config.final, config.diff, SHA256SUMS.
 # Optional: APT_MIRROR=http://host/debian  (a closer mirror for the packages of the build container)
 # Requires: docker (your user in the docker group; otherwise "sudo docker"), curl, python3, tar.
@@ -45,6 +45,7 @@ echo "base kernel md5: $(md5sum < "$W/base_vmlinuz" | cut -c1-32)" | tee "$W/out
 
 cp "$NURA"/kernel/patches/*.patch "$W/patches/"
 cp "$NURA"/*/kernel/patches/0[1-9][0-9][0-9]-*.patch "$W/patches/"
+cp -r "$HERE/modules/." "$W/modules/"
 cp "$HERE/kbuild_inner.sh" "$W/kbuild_inner.sh"
 echo "[3/4] building in a debian:trixie container (aarch64 cross toolchain)"
 "${DOCKER[@]}" run --rm --network host -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e APT_MIRROR="${APT_MIRROR:-}" \

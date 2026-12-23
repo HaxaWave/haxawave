@@ -1,0 +1,64 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-3.0-only
+# qcom-sdr-lg-sim-unlock status|unlock|lock [-y]   (run as root; on the LG Leon LTE, from a Nura card)
+#
+# Takes the network (SIM) lock off the LG Leon LTE by patching a copy of the phone's own modem firmware image - nothing is written
+# to the phone's eMMC. The copy is made on the card from the modem partition (read only), patched by
+# /usr/lib/lg-sim-unlock/lg_simlock_unlock.py (patch v6c: 12 bytes in segment 17 and its hash), and the modem is started from it
+# from the next boot on (qcom-sdr-modem-fw.service: the image replaces the files of the firmware loader before the modem starts).
+#
+#   status   locked | unlocked | unknown, and why
+#   unlock   make the unlocked image and use it from the next boot (the modem is NOT restarted now)
+#   lock     back to the phone's own firmware from the next boot
+#   -y      unlock: no question
+# The image is the phone's own firmware plus the patch: the script refuses a firmware it does not know (another version than
+# V10b: add its signature to the tool). sdrd is set to work with this image ("custom"), otherwise its first stream would
+# switch the modem back to the locked firmware. Development use; whether you may use it is yours to decide.
+set -eu
+TOOLS=/usr/lib/lg-sim-unlock
+FW=/var/lib/qcom-sdr/modem_unlocked
+STOCK=/run/msm-firmware-loader/mnt/modem/image
+CONF=/etc/qcom-sdr/modem-fw.conf
+log() { echo "qcom-sdr-lg-sim-unlock: $*"; }
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+case "$(tr '\0' '\n' < /proc/device-tree/compatible | head -n 1)" in lg,c50) ;; *) log "this is not the LG Leon"; exit 1 ;; esac
+[ -d "$STOCK" ] || { log "the modem partition is not where msm-firmware-loader mounts it ($STOCK): is the modem up?"; exit 1; }
+
+running() { qcom-sdr-switch-fw running 2>/dev/null || echo stock; }
+state() {
+  if [ "$(running)" = custom ] && [ "$(sed -n 's/^FW_DIR=//p' "$CONF" 2>/dev/null)" = "$FW" ] && [ -f "$FW/modem.mdt" ]; then echo unlocked
+  elif [ "$(running)" = custom ]; then echo "unknown: a custom firmware from another directory runs ($(sed -n 's/^FW_DIR=//p' "$CONF"))"
+  else echo locked; fi
+}
+
+case "${1:-status}" in
+  status)
+    echo "SIM lock: $(state)  (running: $(running), sdrd works with: $(qcom-sdr-switch-fw status 2>/dev/null | sed -n 's/.*sdrd works with: //p'))"
+    [ -d "$FW" ] && { echo "unlocked image on the card: $FW"; python3 "$TOOLS/lg_simlock_unlock.py" info "$FW" 2>&1 | sed 's/^/  /'; }
+    mmcli -m 0 2>/dev/null | grep -E '^\s*(state|operator name|registration)' | sed 's/^ */  /' ;;
+  unlock)
+    if [ "${2:-}" != -y ]; then
+      log "this patches a copy of your modem firmware on the card and starts the modem from it at the next boot (nothing is written to the eMMC)."
+      printf 'continue? [y/N] '; read -r a; case "$a" in y|Y|yes) ;; *) log "stopped"; exit 1 ;; esac
+    fi
+    tmp=$FW.new; rm -rf "$tmp"; mkdir -p "$tmp"; chmod 700 "$tmp"
+    cp "$STOCK"/modem.* "$tmp"/
+    [ -f "$tmp/modem.b17" ] || { rm -rf "$tmp"; log "no segment 17 in the modem partition: not the firmware this was made for"; exit 1; }
+    if ! python3 "$TOOLS/lg_simlock_unlock.py" apply "$tmp"; then rm -rf "$tmp"; log "the firmware is not one this tool knows: nothing changed"; exit 1; fi
+    rm -rf "$FW"; mv "$tmp" "$FW"; chmod 700 "$FW"
+    mkdir -p "${CONF%/*}"
+    if grep -q '^FW_DIR=' "$CONF" 2>/dev/null; then sed -i "s|^FW_DIR=.*|FW_DIR=$FW|" "$CONF"; else printf 'FW_DIR=%s\n' "$FW" > "$CONF"; fi
+    qcom-sdr-switch-fw use custom >/dev/null
+    systemctl enable qcom-sdr-modem-fw.service 2>&1 | grep -v '^Created' || true
+    log "unlocked image made in $FW; the modem starts from it at the next boot (reboot the phone)"
+    ;;
+  lock)
+    rm -rf "$FW"
+    sed -i '/^FW_DIR=/d' "$CONF" 2>/dev/null || true
+    systemctl disable qcom-sdr-modem-fw.service 2>&1 | grep -v '^Removed' || true
+    qcom-sdr-switch-fw use stock >/dev/null
+    log "the phone's own firmware from the next boot (reboot the phone)"
+    ;;
+  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

@@ -1,0 +1,162 @@
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-2.0-only
+# Patch against the Linux kernel (msm8916-mainline), a derivative work of the kernel: GPL-2.0-only.
+# LG Leon LTE (msm8916-lg-c50): the phone's own hardware, nothing HaxaWave needs (that is the modem region of 0101): the touch panel supply and its
+# I2C bus, the TI LM3632 backlight on I2C4 (driver: nura/kernel/modules/lm3632_bl), the battery and the charger (USB
+# state comes from the charger), the VBIF region of the GPU (0004), the regulators the panel and the touch panel need.
+# Result: the same device tree as the one of the card that ran this board (checked node by node).
+--- a/arch/arm64/boot/dts/qcom/msm8916-lg-c50.dts
++++ b/arch/arm64/boot/dts/qcom/msm8916-lg-c50.dts
+@@ -43,6 +43,50 @@
+ 		};
+ 	};
+ 
++	battery: battery {
++		compatible = "simple-battery";
++		device-chemistry = "lithium-ion";
++		charge-full-design-microamp-hours = <1900000>;
++		energy-full-design-microwatt-hours = <7220000>;
++		voltage-min-design-microvolt = <3400000>;
++		voltage-max-design-microvolt = <4350000>;
++		ocv-capacity-celsius = <20>;
++		ocv-capacity-table-0 =
++				<4350000 100>,
++				<4250000 95>,
++				<4150000 90>,
++				<4050000 83>,
++				<3950000 75>,
++				<3850000 66>,
++				<3800000 60>,
++				<3750000 53>,
++				<3700000 45>,
++				<3650000 37>,
++				<3600000 30>,
++				<3550000 23>,
++				<3500000 17>,
++				<3450000 11>,
++				<3400000 6>,
++				<3300000 0>;
++	};
++
++	reg_touch_evdd: regulator-touch-evdd {
++		compatible = "regulator-fixed";
++		regulator-name = "touch-evdd";
++		regulator-min-microvolt = <2800000>;
++		regulator-max-microvolt = <2800000>;
++		regulator-always-on;
++		regulator-boot-on;
++
++		gpio = <&tlmm 9 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++
++		startup-delay-us = <10000>;
++
++		pinctrl-0 = <&ts_evdd_default>;
++		pinctrl-names = "default";
++	};
++
+ 	reg_sd_vmmc: regulator-sdcard-vmmc {
+ 		compatible = "regulator-fixed";
+ 		regulator-name = "sdcard-vmmc";
+@@ -71,11 +115,19 @@
+ 	status = "okay";
+ };
+ 
++&mdss_mdp {
++	/* the VBIF registers: the mdp5 driver programs the QoS of the display pipes from this region */
++	reg = <0x01a01000 0x89000>, <0x01ac8000 0x3000>;
++	reg-names = "mdp_phys", "vbif_phys";
++};
++
+ &mdss_dsi0 {
+ 	panel@0 {
+ 		compatible = "lg,c50-panel";
+ 		reg = <0>;
+ 
++		backlight = <&lm3632>;
++
+ 		port {
+ 			panel_in: endpoint {
+ 				remote-endpoint = <&mdss_dsi0_out>;
+@@ -93,10 +145,51 @@
+ 	qcom,dsi-phy-regulator-ldo-mode;
+ };
+ 
+-&pm8916_usbin {
++&blsp_i2c4 {
++	clock-frequency = <400000>;
++	status = "okay";
++
++	lm3632: lm3632@11 {
++		compatible = "ti,lm3632-bl";
++		reg = <0x11>;
++		lcd-bl-en-gpios = <&tlmm 98 GPIO_ACTIVE_HIGH>;
++	};
++};
++
++&blsp_i2c5 {
++	clock-frequency = <400000>;
+ 	status = "okay";
+ };
+ 
++&pm8916_bms {
++	monitored-battery = <&battery>;
++	power-supplies = <&pm8916_charger>;
++	status = "okay";
++};
++
++&pm8916_charger {
++	monitored-battery = <&battery>;
++	qcom,fast-charge-safe-current = <900000>;
++	qcom,fast-charge-safe-voltage = <4350000>;
++	status = "okay";
++};
++
++&pm8916_usbin {
++	status = "disabled";
++};
++
++&pm8916_l6 {
++	regulator-always-on;
++};
++
++&pm8916_rpm_regulators {
++	l16 {
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		regulator-always-on;
++	};
++};
++
+ &pm8916_vib {
+ 	status = "okay";
+ };
+@@ -119,12 +212,12 @@
+ 
+ &usb {
+ 	dr_mode = "peripheral";
+-	extcon = <&pm8916_usbin>;
++	extcon = <&pm8916_charger>;
+ 	status = "okay";
+ };
+ 
+ &usb_hs_phy {
+-	extcon = <&pm8916_usbin>;
++	extcon = <&pm8916_charger>;
+ };
+ 
+ &venus {
+@@ -155,6 +248,13 @@
+ 		bias-pull-up;
+ 	};
+ 
++	ts_evdd_default: ts-evdd-default-state {
++		pins = "gpio9";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	sd_vmmc_en_default: sd-vmmc-en-default-state {
+ 		pins = "gpio60";
+ 		function = "gpio";

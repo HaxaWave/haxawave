@@ -12,7 +12,7 @@ Default addresses (read-only): IMEM 0x08600000 (outside RAM) and SMEM 0x86300000
 --modem  also read the start of the modem region (its base comes from the device tree). Use it only while the modem
          firmware is running and its XPU allows access: reading a protected area may end in an SError or a reboot.
          The worker thread's window (the last 8 MiB of the mpss reservation, derived from the device tree like
-         hotpatch-apply does: 0x94000000 on the Wileyfox Swift) is read when the
+         hotpatch-apply does: 0x94000000 on the Wileyfox Swift, 0x8c000000 on the LG-H340n) is read when the
          reservation is 96 MiB: it is ordinary reserved RAM.
 Exit status 0 = everything passed.
 """

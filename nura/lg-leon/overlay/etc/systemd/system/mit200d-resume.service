@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-3.0-only
+[Unit]
+Description=LG Leon (Melfas MIT200) touchscreen: the chip is reset after a resume from suspend
+ConditionFirmware=device-tree-compatible(lg,c50)
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target mit200d.service
+Requires=mit200d.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo reset > /run/mit200d.ctl'
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
