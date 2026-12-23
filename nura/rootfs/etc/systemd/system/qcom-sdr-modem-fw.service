@@ -10,7 +10,7 @@ ConditionPathExists=/etc/qcom-sdr/modem-fw.conf
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/qcom-sdr-load-modem-fw.sh
+ExecStart=/usr/local/sbin/qcom-sdr-switch-fw boot
 RemainAfterExit=yes
 
 [Install]

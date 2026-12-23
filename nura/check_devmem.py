@@ -9,9 +9,11 @@ plus 8 MiB for the SDR's DSP worker thread). Then reads each test address throug
 pread(/dev/mem); both must work.
 
 Default addresses (read-only): IMEM 0x08600000 (outside RAM) and SMEM 0x86300000 (reserved, no-map).
---modem  also read the start of the modem region (0x8e800000). Use it only while the modem firmware is running
-         and its XPU allows access: reading a protected area may end in an SError or a reboot.
-         0x94000000 (the worker thread's window) is read when the region is 96 MiB: it is ordinary reserved RAM.
+--modem  also read the start of the modem region (its base comes from the device tree). Use it only while the modem
+         firmware is running and its XPU allows access: reading a protected area may end in an SError or a reboot.
+         The worker thread's window (the last 8 MiB of the mpss reservation, derived from the device tree like
+         hotpatch-apply does: 0x94000000 on the Wileyfox Swift) is read when the
+         reservation is 96 MiB: it is ordinary reserved RAM.
 Exit status 0 = everything passed.
 """
 
@@ -34,21 +36,23 @@ if cfg:
         print('  ', line[0] if line else '%s: not present' % key)
 else:
     print('   /proc/config.gz not available')
-window = False
+window = None
+mpss_base = None
 for d in glob.glob('/sys/firmware/devicetree/base/reserved-memory/mpss@*'):
     reg = read_file(d + '/reg')
     if reg:
         ah, al, sh, sl = struct.unpack('>4I', reg[:16])
         size = (sh << 32) | sl
-        print('   mpss: address %#x size %#x (%.0f MiB)' % ((ah << 32) | al, size, size / 2**20))
+        mpss_base = (ah << 32) | al
+        print('   mpss: address %#x size %#x (%.0f MiB)' % (mpss_base, size, size / 2**20))
         if size >= 0x6000000:
-            window = True  # the 8 MiB above the modem images: reserved for the SDR's DSP worker thread
+            window = mpss_base + size - 0x800000  # the last 8 MiB: reserved for the SDR's DSP worker thread
 
 targets = [('IMEM 0x08600000', 0x08600000), ('SMEM 0x86300000', 0x86300000)]
-if '--modem' in sys.argv:
-    targets.append(('MPSS 0x8e800000', 0x8E800000))
-if window:
-    targets.append(('worker thread window 0x94000000', 0x94000000))
+if '--modem' in sys.argv and mpss_base is not None:
+    targets.append(('MPSS %#x' % mpss_base, mpss_base))
+if window is not None:
+    targets.append(('worker window %#x' % window, window))
 ok = True
 try:
     fd = os.open('/dev/mem', os.O_RDONLY | os.O_SYNC)

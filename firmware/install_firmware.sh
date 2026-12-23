@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Piotr Krysik
 # SPDX-License-Identifier: GPL-3.0-only
 # install_firmware.sh - copy a firmware image built by build.sh to the phone (pmOS) so that the modem can be
-# switched to it with qcom-sdr-switch-fw. Run pmos/install_config.sh first (it installs the switch script).
+# switched to it with qcom-sdr-switch-fw. Run nura/install_config.sh first (it installs the switch script).
 #
 # Usage: install_firmware.sh PIL_DIR [user@HOST] [--switch]
 #   PIL_DIR    directory with modem.mdt and modem.bNN (WORKDIR/out/pil from build.sh)

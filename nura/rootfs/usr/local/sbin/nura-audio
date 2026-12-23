@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-3.0-only
+# nura-audio [status|off|on] - the blacklist of the mainline audio modules (/etc/modprobe.d/blacklist-audio-unstable.conf).
+#   on      sound works (the default: the blacklist is installed disabled, as .conf.disabled)
+#   off     the audio modules are not loaded: a faster start, which helps while developing; with them loaded a modem restart
+#           oopsed the kernel once on the Wileyfox
+#   status  which of the two
+# It takes effect at the next boot (modules already loaded stay loaded). On a card, nura-board-setup does not load the
+# audio modules of the board either while the blacklist is on.
+set -eu
+[ "$(id -u)" = 0 ] || [ -n "${NURA_MODPROBE_D:-}" ] || exec sudo sh "$0" "$@"
+B=${NURA_MODPROBE_D:-/etc/modprobe.d}/blacklist-audio-unstable.conf
+case "${1:-status}" in
+  status)
+    if [ -f "$B" ]; then echo "audio: off (the audio modules are blacklisted)"
+    elif [ -f "$B.disabled" ]; then echo "audio: on"
+    else echo "no blacklist file ($B[.disabled]): audio: on"; fi ;;
+  off)
+    [ -f "$B" ] && { echo "audio is off already"; exit 0; }
+    [ -f "$B.disabled" ] || { echo "no $B.disabled to enable"; exit 1; }
+    mv "$B.disabled" "$B" && echo "audio: off from the next boot" ;;
+  on)
+    [ -f "$B" ] || { echo "audio is on already"; exit 0; }
+    mv "$B" "$B.disabled" && echo "audio: on from the next boot" ;;
+  *) echo "usage: nura-audio [status|off|on]"; exit 1 ;;
+esac

@@ -6,7 +6,7 @@
 # Physical memory pool of 88 MiB
 #
 # Without Q6ZIP compression the image needs more memory: the physical pool grows to 88 MiB
-# (0x05800000), which matches the 88 MiB modem region of the kernel device tree in ../pmos.
+# (0x05800000), which matches the 88 MiB modem region of the kernel device tree in ../nura.
 --- a/config/8916/ms/cust_config.xml
 +++ b/config/8916/ms/cust_config.xml
 @@ -64 +64 @@

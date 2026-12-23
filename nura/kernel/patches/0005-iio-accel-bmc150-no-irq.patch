@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-2.0-only
+# Patch against the Linux kernel (msm8916-mainline), a derivative work of the kernel: GPL-2.0-only.
+# iio: accel: bmc150: a device without an interrupt (the Wileyfox's accelerometer) oopsed in bmc150_accel_set_interrupt()
+# when iio-sensor-proxy enabled the buffer. The same change as the upstream fix of CVE-2025-68330 (stable 6.12.61): the
+# irq is kept in the driver state and the call does nothing without it.
+--- a/drivers/iio/accel/bmc150-accel.h
++++ b/drivers/iio/accel/bmc150-accel.h
+@@ -57,6 +57,7 @@
+ 
+ struct bmc150_accel_data {
+ 	struct regmap *regmap;
++	int irq;
+ 	struct regulator_bulk_data regulators[2];
+ 	struct bmc150_accel_interrupt interrupts[BMC150_ACCEL_INTERRUPTS];
+ 	struct bmc150_accel_trigger triggers[BMC150_ACCEL_TRIGGERS];
+--- a/drivers/iio/accel/bmc150-accel-core.c
++++ b/drivers/iio/accel/bmc150-accel-core.c
+@@ -529,6 +529,10 @@
+ 	const struct bmc150_accel_interrupt_info *info = intr->info;
+ 	int ret;
+ 
++	/* We do not always have an IRQ */
++	if (data->irq <= 0)
++		return 0;
++
+ 	if (state) {
+ 		if (atomic_inc_return(&intr->users) > 1)
+ 			return 0;
+@@ -1638,6 +1642,7 @@
+ 
+ 	data->regmap = regmap;
+ 	data->type = type;
++	data->irq = irq;
+ 
+ 	if (!bmc150_apply_acpi_orientation(dev, &data->orientation)) {
+ 		ret = iio_read_mount_matrix(dev, &data->orientation);

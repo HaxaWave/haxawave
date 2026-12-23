@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-2.0-only
+# Patch against the Linux kernel (msm8916-mainline), a derivative work of the kernel: GPL-2.0-only.
+# arm64: dts: qcom: msm8916: the display controller's bandwidth vote (MDP -> DDR). The MSM8916 interconnect driver is in the
+# kernel but nothing asked it for bandwidth, and mdp5 warned "No interconnect support may cause display underflows!": the DSI
+# interface (INTF_1) underran at every wake-up of the screen (mdp5_irq_error_handler errors: 04000000, a visible flicker).
+# Needs CONFIG_INTERCONNECT_QCOM_MSM8916 (nura/kernel/kbuild_inner.sh).
+--- a/arch/arm64/boot/dts/qcom/msm8916.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8916.dtsi
+@@ -1598,6 +1598,9 @@
+ 
+ 				iommus = <&apps_iommu 4>;
+ 
++				interconnects = <&snoc MASTER_MDP_PORT0 &bimc SLAVE_EBI_CH0>;
++				interconnect-names = "mdp0-mem";
++
+ 				ports {
+ 					#address-cells = <1>;
+ 					#size-cells = <0>;

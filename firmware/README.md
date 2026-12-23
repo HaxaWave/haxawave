@@ -20,7 +20,7 @@ at its top.
   compressed.
 - **`0003-88mib-physical-pool`**: the physical pool grows to 88 MiB
   (`cust_config.xml`), matching the 88 MiB of the modem region the kernel
-  reserves for the image in `../pmos`. Not needed by the sample stream any
+  reserves for the image in `../nura`. Not needed by the sample stream any
   more (its ring lives in the hotpatch worker thread's own region, `../hotpatch`);
   it stays for development.
 - **`0004-soc-id-msm8916`**: the chip reports SoC id 0x2000 (MSM8916)
@@ -64,7 +64,7 @@ task: the AP reads and writes memory through `/dev/mem`, and code that has to
 touch DSP-side registers is itself a program run through `cmd = 29` (see
 `../sdr/dsp`).
 
-**Since 2026-11-29 the sample stream does not use the task**: `sdrd` runs its
+**The sample stream does not use the task**: `sdrd` runs its
 DSP programs on the hotpatch worker thread (`../hotpatch`), which speaks the same
 control-block protocol and exists on the stock firmware too. The task's remaining
 role is development: `hotpatch-apply --via-sandbox` uses its `CALL_FN` to start
@@ -99,7 +99,7 @@ and builds the firmware inside it. Result: `WORKDIR/out/pil/modem.mdt` and
 ## Install on the phone
 
 ```
-bash ../pmos/install_config.sh                  # once: installs qcom-sdr-switch-fw and the other helpers
+bash ../nura/install_config.sh                  # once: installs qcom-sdr-switch-fw and the other helpers
 bash install_firmware.sh WORKDIR/out/pil        # copies the image to /var/lib/qcom-sdr/modem (asks for the passwords)
 ssh -t user@172.16.42.1 'sudo qcom-sdr-switch-fw custom force'    # restart the modem with the custom firmware
 ssh -t user@172.16.42.1 'sudo qcom-sdr-switch-fw stock'     # back to the firmware from the modem partition
@@ -109,7 +109,7 @@ The phone stays on the stock firmware after a reboot unless you enable
 `qcom-sdr-modem-fw.service` (`sudo systemctl enable qcom-sdr-modem-fw.service`),
 which loads the custom image at every boot. With the custom image loaded at boot
 the modem is not restarted while the phone runs, so the audio module blacklist
-(see `../pmos`) is not needed and sound works normally. Every restart of the
+(see `../nura`) is not needed and sound works normally. Every restart of the
 modem is a small risk: after about ten in a row it may fail to boot
 (`PBL boot timed out` in `dmesg`); then reboot the phone.
 
@@ -121,5 +121,4 @@ sudo python3 check_sandbox.py ping      # prints the control block and the task 
 ```
 
 The diagnostic channel of the modem (`/dev/wwan0qcdm0`, needed to put the modem
-into factory test mode) requires the patched kernel module from `../pmos` (patch
-0003 and `install_config.sh`).
+into factory test mode) requires the kernel of `../nura/kernel` (patch 0003).
