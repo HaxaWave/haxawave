@@ -1,7 +1,8 @@
 #!/bin/bash
 # SPDX-FileCopyrightText: 2026 Piotr Krysik
 # SPDX-License-Identifier: GPL-3.0-only
-# build_card.sh BASE.img KERNEL_OUT OUT.img [--sdr SDR_OUT | --no-sdr] [--lg-sim-unlock] [--ssh] [--no-fetch-fw] [--fw-cache DIR] [--extra-tree DIR]   (no root, nothing is mounted)
+# build_card.sh BASE.img KERNEL_OUT OUT.img [--sdr SDR_OUT | --no-sdr] [--lg-sim-unlock] [--ssh] [--no-fetch-fw] [--fw-cache DIR] [--extra-tree DIR]
+#                 [--ssh-key FILE]... [--autologin] [--no-lock] [--user NAME]   (no root, nothing is mounted)
 #
 # One card for every phone of this repository, from a Nura image and the kernel build of nura/kernel:
 #   boot partition   our kernel + initramfs + the device trees of every board + "stock" (the image's kernel: the way back)
@@ -28,16 +29,26 @@
 #          modes are kept, the owner is root): the owner's own programs, which do not belong to this repository.
 #   --ssh: sshd starts at boot (the image has it off until it is switched on in the phone's settings; for working without a
 #          screen. The password of the image is public: use it on a network you trust)
+#   --ssh-key FILE: the public key FILE may log in as the user over ssh (repeat for more keys): the keys go to /etc/ssh/authorized_keys.d/USER,
+#          sshd starts at boot (as with --ssh) and the password login is OFF (only the keys). Without this option the image's password login stays
+#   --autologin: greetd starts the phone's session (phosh-session) for the user at boot, without the greeter's login
+#   --no-lock: no lock screen (the screen is never locked, Phosh starts unlocked): a dconf set "no-lock" and a drop-in of Phosh's unit
+#   --user NAME: the user of the session for --autologin and --ssh-key (default "user", the one of the Nura image)
+#   --extra-tree also gets what the files need to work: a sudoers file gets mode 440 (sudo ignores other modes), a stale icon cache is
+#          removed when the tree brings icons (GTK then reads the icon directories), and a warning is printed for a desktop entry without
+#          X-Purism-FormFactor (Phosh hides such an application from its app grid).
 # The result is checked part by part. Nothing is written to a card here: write_sd.sh does that, with the owner's consent.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); NURA=$(cd "$HERE/.." && pwd)
 BASE=$(readlink -f "${1:?usage: build_card.sh BASE.img KERNEL_OUT OUT.img [--sdr SDR_OUT | --no-sdr] [--lg-sim-unlock] [--ssh]}")
 K=$(readlink -f "${2:?}"); OUT=${3:?}; shift 3
-SSH=0; UNLOCK=0; SDR=${TMPDIR:-/tmp}/modem-fw-build/sdr; NOSDR=0; FETCHFW=1; FWKEYS=""; EXTRA=""
+SSH=0; UNLOCK=0; AUTOLOGIN=0; NOLOCK=0; CUSER=user; KEYS=(); SDR=${TMPDIR:-/tmp}/modem-fw-build/sdr; NOSDR=0; FETCHFW=1; FWKEYS=""; EXTRA=""
 export NURA_FW_CACHE=${NURA_FW_CACHE:-$HOME/.cache/nura/fw}
 while [ $# -gt 0 ]; do
   case "$1" in --ssh) SSH=1; shift ;; --lg-sim-unlock) UNLOCK=1; shift ;; --sdr) SDR=$2; shift 2 ;; --no-sdr) NOSDR=1; shift ;;
     --no-fetch-fw) FETCHFW=0; shift ;; --fw-cache) NURA_FW_CACHE=$(readlink -m "$2"); export NURA_FW_CACHE; shift 2 ;; --fw-keys) FWKEYS=$2; shift 2 ;; --extra-tree) EXTRA=$(readlink -f "$2"); [ -d "$EXTRA" ] || { echo "$2 is not a directory"; exit 1; }; shift 2 ;;
+    --autologin) AUTOLOGIN=1; shift ;; --no-lock) NOLOCK=1; shift ;; --user) CUSER=$2; shift 2 ;;
+    --ssh-key) [ -s "$2" ] && ssh-keygen -l -f "$2" >/dev/null 2>&1 || { echo "$2 is not a public key file"; exit 1; }; KEYS+=("$(readlink -f "$2")"); SSH=1; shift 2 ;;
     *) echo "unknown option $1"; exit 1 ;; esac
 done
 REL=$(cat "$K/kernelrelease")
@@ -112,9 +123,42 @@ OPS+=(--file "$HERE/firmware_table.json:/usr/share/nura/firmware_table.json")
 # --lg-sim-unlock the unit of the first boot (nura/lg-leon/overlay) makes and selects the unlocked image
 OPS+=(--tree "$NURA/lg-leon/sim-unlock:/usr/lib/lg-sim-unlock" --file "$REPO/firmware/pil_split.py:/usr/lib/lg-sim-unlock/pil_split.py")
 [ "$UNLOCK" = 0 ] || OPS+=(--link /etc/systemd/system/nura-lg-sim-unlock.service:/etc/systemd/system/multi-user.target.wants/nura-lg-sim-unlock.service)
+# the session of the owner: what the image of the base has is read from the base and changed here (nothing is guessed)
+CF=$T/cfg; mkdir -p "$CF"; BASEFS="$BASE?offset=$((P2START * 512))"
+base_file() { debugfs -R "cat $1" "$BASEFS" 2>/dev/null; }
+if [ "$AUTOLOGIN" = 1 ]; then
+  base_file /etc/phrog/greetd-config.toml > "$CF/greetd-config.toml"
+  grep -q '^\[default_session\]' "$CF/greetd-config.toml" || { echo "the base has no /etc/phrog/greetd-config.toml: --autologin does not know this greeter"; exit 1; }
+  if grep -q '^\[initial_session\]' "$CF/greetd-config.toml"; then echo "   autologin: the base has an initial_session already: left as it is"
+  else printf '\n[initial_session]\ncommand = "phosh-session"\nuser = "%s"\n' "$CUSER" >> "$CF/greetd-config.toml"; echo "   autologin: phosh-session for $CUSER"; fi
+  OPS+=(--file "$CF/greetd-config.toml:/etc/phrog/greetd-config.toml")
+fi
+if [ "$NOLOCK" = 1 ]; then
+  base_file /usr/lib/systemd/user/mobi.phosh.Shell.service | grep -q '^ExecStart=/usr/libexec/phosh$' || { echo "the base's mobi.phosh.Shell.service does not start /usr/libexec/phosh: --no-lock does not know this Phosh"; exit 1; }
+  mkdir -p "$CF/nolock"; printf '[Service]\nExecStart=\nExecStart=/usr/libexec/phosh --unlocked\n' > "$CF/nolock/unlocked.conf"
+  printf 'no-lock\n' > "$CF/dconf-extra"
+  OPS+=(--file "$CF/nolock/unlocked.conf:/etc/systemd/user/mobi.phosh.Shell.service.d/unlocked.conf" --file "$CF/dconf-extra:/etc/nura/dconf-extra")
+  echo "   no lock screen: dconf set no-lock + Phosh --unlocked"
+fi
+if [ "${#KEYS[@]}" -gt 0 ]; then
+  cat "${KEYS[@]}" > "$CF/authorized_keys"
+  printf '%s\n' '# Written by build_card.sh --ssh-key: the keys of /etc/ssh/authorized_keys.d/USER (root owns them, the user cannot change them) and no passwords' \
+    'AuthorizedKeysFile /etc/ssh/authorized_keys.d/%u .ssh/authorized_keys' 'PubkeyAuthentication yes' 'PasswordAuthentication no' \
+    'KbdInteractiveAuthentication no' 'AuthenticationMethods publickey' > "$CF/10-nura-keys-only.conf"
+  base_file /etc/ssh/sshd_config | grep -qE '^Include +/etc/ssh/sshd_config.d/\*\.conf' || { echo "the base's sshd_config does not include sshd_config.d: --ssh-key would not turn the passwords off"; exit 1; }
+  OPS+=(--file "$CF/authorized_keys:/etc/ssh/authorized_keys.d/$CUSER" --file "$CF/10-nura-keys-only.conf:/etc/ssh/sshd_config.d/10-nura-keys-only.conf")
+  echo "   ssh: ${#KEYS[@]} key(s) for $CUSER, passwords off"
+fi
 # what only one board needs (nura/<board>/overlay): its units say which phone they are for (ConditionFirmware)
 for o in "$NURA"/*/overlay; do [ "$o" = "$HERE/overlay" ] || [ ! -d "$o" ] || OPS+=(--tree "$o:/"); done
-[ -z "$EXTRA" ] || OPS+=(--tree "$EXTRA:/")
+if [ -n "$EXTRA" ]; then
+  OPS+=(--tree "$EXTRA:/")
+  for f in "$EXTRA"/etc/sudoers.d/*; do [ -f "$f" ] || continue; OPS+=(--chmod "f0440:/etc/sudoers.d/$(basename "$f")")
+    ! command -v visudo >/dev/null || visudo -c -q -f "$f" || { echo "$f is not a valid sudoers file"; exit 1; }; done
+  [ ! -d "$EXTRA/usr/share/icons/hicolor" ] || [ -e "$EXTRA/usr/share/icons/hicolor/icon-theme.cache" ] || OPS+=(--rm /usr/share/icons/hicolor/icon-theme.cache)
+  for f in "$EXTRA"/usr/share/applications/*.desktop; do [ -f "$f" ] || continue
+    grep -q '^X-Purism-FormFactor=' "$f" || echo "!! $(basename "$f"): no X-Purism-FormFactor=Workstation;Mobile; - Phosh will not show it in the app grid"; done
+fi
 python3 "$HERE/bake_rootfs.py" "$OUT" $((P2START * 512)) "${OPS[@]}"
 
 echo "== 4/4 check of the whole image"

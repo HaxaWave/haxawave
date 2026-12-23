@@ -6,12 +6,13 @@
 # the device tree and its profile read from /usr/share/qcom-sdr/boards/<compatible>.conf (the same file that sdrd reads; shell syntax):
 #   NURA_HOSTNAME   host name
 #   NURA_USB_IP     the phone's address on the USB network (a.b.c.1; the host gets a.b.c.2 by DHCP): every phone has its own, so
-#                   that scripts and ssh aliases tell them apart. Written to /etc/unudhcpd.conf, which the NetworkManager
-#                   dispatcher of the image reads when usb0 comes up (the initramfs has the default 172.16.42.1 until then)
+#                   that scripts and ssh aliases tell them apart. Written to /etc/unudhcpd.conf (read by unudhcpd@usb0 or by the
+#                   dispatcher of the older image) and put on usb0 (the initramfs has the default 172.16.42.1 until then)
 #   NURA_MODULES    modules loaded at boot besides the ones the device tree asks for
 #   NURA_AUDIO_MODULES  the same for the sound: loaded unless the audio blacklist is on (nura-audio off)
 #   NURA_DCONF      names of sets of desktop settings for this board (/usr/share/nura/dconf/<name>.conf, dconf key files):
 #                   they become the system database "nura-board", which /etc/dconf/profile/user puts under the user's own settings
+#                   (the names in /etc/nura/dconf-extra, one per line or blank separated, are added to every board's)
 # The modem's EFS is the phone's own (calibration, IMEI): modem_fs1, modem_fs2, modem_fsc, modem_fsg - copies of its
 # partitions modemst1, modemst2, fsc, fsg. nura-efs keeps one directory per PHONE (not per model) on the card and copies the
 # partitions the first time the card runs in a phone it has not seen; rmtfs works on those files (/var/lib/rmtfs -> the
@@ -39,19 +40,36 @@ if [ -n "$NURA_HOSTNAME" ]; then
     hostname "$NURA_HOSTNAME"
 fi
 
-# the address on the USB network: /etc/unudhcpd.conf is what the image's NetworkManager dispatcher (50-tethering.sh) takes the
-# address and the DHCP range from when usb0 comes up, before anyone logs in
+# the address on the USB network. /etc/unudhcpd.conf is read by both kinds of image, each its own names (one file holds both):
+#   unudhcpd_host_ip / unudhcpd_client_ip   the NetworkManager dispatcher (50-tethering.sh) of the older image
+#   UNUDHCPD_SERVER / UNUDHCPD_CLIENT       unudhcpd@usb0.service (EnvironmentFile) of the systemd image
+# The initramfs has put the default 172.16.42.1 on usb0 and it stays there after the switch to the root file system, so for any
+# other address usb0 is re-addressed here and the DHCP server is restarted, before anyone logs in
 if [ -n "$NURA_USB_IP" ]; then
     case "$NURA_USB_IP" in
         *[!0-9.]*|*.*.*.*.*|"") echo "nura-board: NURA_USB_IP='$NURA_USB_IP' is not an IPv4 address: left as it is" >&2 ;;
         *.*.*.*)
+            CLIENT_IP=${NURA_USB_IP%.*}.2
             want="unudhcpd_host_ip=$NURA_USB_IP
-unudhcpd_client_ip=${NURA_USB_IP%.*}.2"
-            have=$(grep '^unudhcpd_' "$R/etc/unudhcpd.conf" 2>/dev/null || true)
+unudhcpd_client_ip=$CLIENT_IP
+UNUDHCPD_SERVER=$NURA_USB_IP
+UNUDHCPD_CLIENT=$CLIENT_IP"
+            have=$(grep -iE '^unudhcpd_' "$R/etc/unudhcpd.conf" 2>/dev/null || true)
+            changed=0
             if [ "$want" != "$have" ]; then
                 { echo "# Written at every boot by nura-board-setup from the board profile (NURA_USB_IP): the address of this phone on the USB network."
                   echo "$want"; } > "$R/etc/unudhcpd.conf"
+                changed=1
             fi
+            if [ -d "$R/sys/class/net/usb0" ]; then
+                cur=$(ip -4 -o addr show dev usb0 2>/dev/null | awk '{print $4}' | tr '\n' ' ')
+                if [ "$cur" != "$NURA_USB_IP/16 " ]; then
+                    ip -4 addr flush dev usb0 && ip addr add "$NURA_USB_IP/16" dev usb0 \
+                        || echo "nura-board: usb0 could not be given $NURA_USB_IP/16" >&2
+                    changed=1
+                fi
+            fi
+            [ "$changed" = 0 ] || systemctl --no-block try-restart unudhcpd@usb0.service 2>/dev/null || true
             # NetworkManager's profile of usb0 holds the address too (the dispatcher rewrites it only after usb0 is up with the old one)
             K="$R/etc/NetworkManager/system-connections/USB Networking.nmconnection"
             if [ -f "$K" ] && ! grep -qx "address1=$NURA_USB_IP/16" "$K"; then sed -i "s|^address1=.*|address1=$NURA_USB_IP/16|" "$K"; fi ;;
@@ -72,6 +90,8 @@ fi
 # the desktop settings of this board: one system database of dconf, rebuilt when the sets changed (before the EFS: the screen
 # must behave whatever happens to the modem)
 DB=$R/etc/dconf/db/nura-board.d; SETS=$R/var/lib/nura/dconf-sets
+# the sets the card was built with besides the board's own (build_card.sh --no-lock): names in /etc/nura/dconf-extra
+NURA_DCONF="$NURA_DCONF $(cat "$R/etc/nura/dconf-extra" 2>/dev/null || true)"
 want=$(echo $NURA_DCONF); have=$(cat "$SETS" 2>/dev/null || true)
 if [ "$want" != "$have" ]; then
     rm -rf "$DB" "$R/etc/dconf/db/nura-board"

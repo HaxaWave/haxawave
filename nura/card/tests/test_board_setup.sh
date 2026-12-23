@@ -59,26 +59,60 @@ for c in 'lg,c50' 'longcheer,l8150'; do
     *) echo "FAIL [dconf $c] have=$have first=$first second=$second"; fail=1 ;;
   esac
 done
+# the sets the card was built with (--no-lock) are added to every board's
+t=$X/dc_extra; mkdir -p "$t/proc/device-tree" "$t/etc/nura" "$t/run" "$t/var/lib/nura/efs/lg,c50" "$t/usr/share"; cp -r "$S/usr/share/nura" "$P" "$t/usr/share/"
+printf 'lg,c50\0qcom,msm8916\0' > "$t/proc/device-tree/compatible"; echo no-lock > "$t/etc/nura/dconf-extra"
+: > "$X/calls"; PATH=$X/bin:$PATH NURA_ROOT=$t sh "$S/usr/local/sbin/nura-board-setup" >/dev/null 2>&1
+have=$(ls "$t/etc/dconf/db/nura-board.d" 2>/dev/null | tr '\n' ' ')
+if [ "$have" = "10-no-lock 10-phosh-suspend 10-screen-on " ] && grep -q "disable-lock-screen=true" "$S/usr/share/nura/dconf/no-lock.conf"; then echo "ok   [dconf extra] no-lock is added to the board's sets"; else echo "FAIL [dconf extra] have=$have"; fail=1; fi
 grep -q "idle-delay=uint32 0" "$S/usr/share/nura/dconf/screen-on.conf" && grep -q "sleep-inactive-battery-type" "$S/usr/share/nura/dconf/no-auto-suspend.conf" && grep -qx "system-db:nura-board" "$S/etc/dconf/profile/user" && echo "ok   [dconf] the set and the profile are in the overlay" || { echo "FAIL [dconf] set or profile missing"; fail=1; }
 # every phone has its own address on the USB network (written for the image's NetworkManager dispatcher)
 ck_usb() { local got; got=$(grep -v '^#' "$X/$1/etc/unudhcpd.conf" 2>/dev/null | tr '\n' ' '); if [ "$got" = "$2" ]; then echo "ok   [usb $1] $2"; else echo "FAIL [usb $1] got '$got', want '$2'"; fail=1; fi; }
-ck_usb lg_ok "unudhcpd_host_ip=172.16.43.1 unudhcpd_client_ip=172.16.43.2 "
-ck_usb wf_ok "unudhcpd_host_ip=172.16.42.1 unudhcpd_client_ip=172.16.42.2 "
+# both names are in the file: the older image's dispatcher reads the lower case ones, unudhcpd@usb0.service the upper case ones
+ck_usb lg_ok "unudhcpd_host_ip=172.16.43.1 unudhcpd_client_ip=172.16.43.2 UNUDHCPD_SERVER=172.16.43.1 UNUDHCPD_CLIENT=172.16.43.2 "
+ck_usb wf_ok "unudhcpd_host_ip=172.16.42.1 unudhcpd_client_ip=172.16.42.2 UNUDHCPD_SERVER=172.16.42.1 UNUDHCPD_CLIENT=172.16.42.2 "
+if [ "$(grep -h '^UNUDHCPD_SERVER=' "$X/lg_ok/etc/unudhcpd.conf" "$X/wf_ok/etc/unudhcpd.conf" | sort -u | wc -l)" = 2 ]; then echo "ok   [usb] the LG and the Wileyfox have different addresses"; else echo "FAIL [usb] the same address on both"; fail=1; fi
 t=$X/usb_again; cp -a "$X/lg_ok" "$t"; touch -d '2020-01-01' "$t/etc/unudhcpd.conf"
-printf 'unudhcpd_host_ip=172.16.43.1\nunudhcpd_client_ip=172.16.43.2\n' > "$t/etc/unudhcpd.conf"; touch -d '2020-01-01' "$t/etc/unudhcpd.conf"
+printf 'unudhcpd_host_ip=172.16.43.1\nunudhcpd_client_ip=172.16.43.2\nUNUDHCPD_SERVER=172.16.43.1\nUNUDHCPD_CLIENT=172.16.43.2\n' > "$t/etc/unudhcpd.conf"; touch -d '2020-01-01' "$t/etc/unudhcpd.conf"
 PATH=$X/bin:$PATH NURA_ROOT=$t NURA_EFS_TOOL=$X/bin/efs_ok sh "$S/usr/local/sbin/nura-board-setup" >/dev/null 2>&1
 if [ "$(stat -c %Y "$t/etc/unudhcpd.conf")" = "$(date -d 2020-01-01 +%s)" ]; then echo "ok   [usb] the same address: the file is not rewritten"; else echo "FAIL [usb] rewritten"; fail=1; fi
 # a card moved from the LG to the Wileyfox gets the Wileyfox's address back
 t=$X/usb_moved; cp -a "$X/lg_ok" "$t"
 printf 'longcheer,l8150\0qcom,msm8916\0' > "$t/proc/device-tree/compatible"
 PATH=$X/bin:$PATH NURA_ROOT=$t NURA_EFS_TOOL=$X/bin/efs_ok sh "$S/usr/local/sbin/nura-board-setup" >/dev/null 2>&1
-ck_usb usb_moved "unudhcpd_host_ip=172.16.42.1 unudhcpd_client_ip=172.16.42.2 "
+ck_usb usb_moved "unudhcpd_host_ip=172.16.42.1 unudhcpd_client_ip=172.16.42.2 UNUDHCPD_SERVER=172.16.42.1 UNUDHCPD_CLIENT=172.16.42.2 "
 # NetworkManager's profile of usb0 follows the board's address; the rest of the profile stays
 t=$X/usb_nm; cp -a "$X/lg_ok" "$t"; mkdir -p "$t/etc/NetworkManager/system-connections"
 printf '[connection]\nid=USB Networking\n[ipv4]\naddress1=172.16.42.1/16\nmethod=manual\n' > "$t/etc/NetworkManager/system-connections/USB Networking.nmconnection"
 PATH=$X/bin:$PATH NURA_ROOT=$t NURA_EFS_TOOL=$X/bin/efs_ok sh "$S/usr/local/sbin/nura-board-setup" >/dev/null 2>&1
 got=$(grep -E '^(address1|method|id)=' "$t/etc/NetworkManager/system-connections/USB Networking.nmconnection" | tr '\n' ' ')
 if [ "$got" = "id=USB Networking address1=172.16.43.1/16 method=manual " ]; then echo "ok   [usb] the NetworkManager profile of usb0 has the board's address"; else echo "FAIL [usb] profile: $got"; fail=1; fi
+# usb0 itself: the initramfs left 172.16.42.1/16 on it; the LG gets its own address (and unudhcpd@usb0 is restarted), the
+# Wileyfox keeps the one it has (nothing restarted), and a second run changes nothing. `ip` is a stub that keeps the address in a file.
+cat > "$X/bin/ip" <<'IP'
+#!/bin/sh
+echo "ip $*" >> "$IPLOG"
+case "$*" in
+  "-4 -o addr show dev usb0") [ -s "$IPSTATE" ] && echo "5: usb0    inet $(cat "$IPSTATE") scope global usb0" ;;
+  "-4 addr flush dev usb0") : > "$IPSTATE" ;;
+  "addr add "*" dev usb0") echo "$3" > "$IPSTATE" ;;
+esac
+exit 0
+IP
+chmod +x "$X/bin/ip"
+usb0_run() { # name compat
+  local t=$X/$1; mkdir -p "$t/proc/device-tree" "$t/etc" "$t/run" "$t/var/lib" "$t/usr/share" "$t/sys/class/net/usb0"; cp -r "$S/usr/share/nura" "$P" "$t/usr/share/"
+  printf '%s\0qcom,msm8916\0' "$2" > "$t/proc/device-tree/compatible"
+  : > "$X/calls"; : > "$X/iplog"
+  IPLOG=$X/iplog IPSTATE=$X/ipstate PATH=$X/bin:$PATH NURA_ROOT=$t sh "$S/usr/local/sbin/nura-board-setup" > "$t/out" 2>&1
+}
+echo 172.16.42.1/16 > "$X/ipstate"; usb0_run u_lg 'lg,c50'
+if [ "$(cat "$X/ipstate")" = 172.16.43.1/16 ] && grep -q "systemctl --no-block try-restart unudhcpd@usb0.service" "$X/calls"; then echo "ok   [usb0 lg] 172.16.42.1 became 172.16.43.1/16 and unudhcpd@usb0 was restarted"; else echo "FAIL [usb0 lg] state=$(cat "$X/ipstate") calls=$(cat "$X/calls")"; fail=1; fi
+IPLOG=$X/iplog IPSTATE=$X/ipstate; export IPLOG IPSTATE
+: > "$X/calls"; : > "$X/iplog"; PATH=$X/bin:$PATH NURA_ROOT=$X/u_lg sh "$S/usr/local/sbin/nura-board-setup" >/dev/null 2>&1
+if ! grep -q "unudhcpd" "$X/calls" && ! grep -qE "addr (add|flush)" "$X/iplog"; then echo "ok   [usb0 lg again] nothing re-addressed, nothing restarted"; else echo "FAIL [usb0 lg again] $(cat "$X/iplog" "$X/calls")"; fail=1; fi
+echo 172.16.42.1/16 > "$X/ipstate"; usb0_run u_wf 'longcheer,l8150'
+if [ "$(cat "$X/ipstate")" = 172.16.42.1/16 ] && ! grep -qE "addr (add|flush)" "$X/iplog" && grep -q try-restart "$X/calls"; then echo "ok   [usb0 wileyfox] keeps 172.16.42.1 (the file is new, so the server is restarted once)"; else echo "FAIL [usb0 wileyfox] state=$(cat "$X/ipstate") ip=$(cat "$X/iplog") calls=$(cat "$X/calls")"; fail=1; fi
 # a second run changes nothing and does not reload the modules
 : > "$X/calls"; PATH=$X/bin:$PATH NURA_ROOT=$X/lg_ok sh "$S/usr/local/sbin/nura-board-setup" >/dev/null 2>&1
 if ! grep -q systemctl "$X/calls"; then echo "ok   [again] no module reload"; else echo "FAIL [again] reloaded"; fail=1; fi

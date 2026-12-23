@@ -20,7 +20,13 @@ bash nura/card/write_sd.sh card.img /dev/<card> <sectors>                # the o
 The sample stream is on the card from the first boot (below): `--sdr DIR` names the output of `sdr/build.sh` (default `${TMPDIR:-/tmp}/modem-fw-build/sdr`),
 `--no-sdr` leaves it out. `--lg-sim-unlock` takes the SIM lock of the LG Leon off at the first boot (`../lg-leon/README.md`, "The SIM lock").
 `--extra-tree DIR` puts a directory of the owner's own files on the root partition as they are (owner root, modes kept; for programs that do not belong to this repository). `--ssh` starts `sshd` at boot: the image has it off until the phone's settings switch it on (System, Secure Shell), and its password
-is public. `--no-fetch-fw` / `--fw-cache DIR` / `--fw-keys "KEY ..."` concern the modem firmware ([below](#the-modem-firmware)).
+is public.
+The session of the owner, for a phone that is only a radio on a bench (each is read from the base image and changed in the card, nothing on the phone):
+`--ssh-key FILE` (repeat for more keys) puts the public key in `/etc/ssh/authorized_keys.d/USER` (root owns it), starts `sshd` and turns the password login off;
+`--autologin` makes greetd start `phosh-session` for the user at boot; `--no-lock` turns the lock screen off (dconf set `no-lock`, Phosh `--unlocked`);
+`--user NAME` is the user for these (default `user`). `--extra-tree` also gives a sudoers file mode 440, removes the stale icon cache when the tree brings icons,
+and warns about a desktop entry without `X-Purism-FormFactor=Workstation;Mobile;`, without which Phosh does not show the application in its app grid.
+`--no-fetch-fw` / `--fw-cache DIR` / `--fw-keys "KEY ..."` concern the modem firmware ([below](#the-modem-firmware)).
 
 Nothing here needs root: the images are made and checked with `mke2fs -d` and `debugfs`.
 
@@ -150,7 +156,7 @@ Two phones of the same model have two units, and a phone never finds the directo
 (`lg,c50`, `longcheer,l8150`) and its profile `/usr/share/qcom-sdr/boards/<compatible>.conf` (the one file per board; `sdrd` reads the other keys of it): the host name, the modules to load
 besides the ones the device tree asks for (`NURA_MODULES`; `NURA_AUDIO_MODULES` for the sound, loaded unless the audio blacklist is on:
 `nura-audio on|off|status`), the sets of desktop settings, and the phone's own address on the USB network (`NURA_USB_IP`, written to
-`/etc/unudhcpd.conf` and the NetworkManager profile of `usb0`: the Wileyfox `172.16.42.1`, the LG Leon `172.16.43.1`; the host gets `.2`). The modem's EFS is the phone's own (calibration, IMEI) and the EFS of another phone
+`/etc/unudhcpd.conf` in both formats (`UNUDHCPD_SERVER`/`UNUDHCPD_CLIENT` for `unudhcpd@usb0.service` of the generic image, `unudhcpd_host_ip`/`unudhcpd_client_ip` for the older one) and put on `usb0`, whose address the initramfs set to the default `172.16.42.1`, with a restart of `unudhcpd@usb0`: the Wileyfox `172.16.42.1`, the LG Leon `172.16.43.1`; the host gets `.2`). The modem's EFS is the phone's own (calibration, IMEI) and the EFS of another phone
 makes the test mode refuse, so the script asks `nura-efs` for the directory of THIS phone and makes `/var/lib/rmtfs` a link to it; rmtfs
 works on those files (never on the eMMC partitions), and **when the EFS of this phone cannot be found or copied the script fails and
 rmtfs, which requires it, does not start**. `reboot-to-android` refuses on any
