@@ -303,6 +303,12 @@ to have it:
 3. **LG Leon**: its `aboot` has no usable fastboot, so a patched `aboot` and lk2nd are written to the phone: `nura/lg-leon/README.md`
    (the whole path from the stock Android; each write needs the owner's consent).
 
+**The modem firmware** is not distributed. `build_card.sh` takes the one image per phone that has a public source, by itself, from where it
+is kept (the Internet Archive for the Wileyfox, lgrom.com for the LG's V10z), reads only its ~30 MB modem partition and checks it against
+[`nura/card/firmware_table.json`](nura/card/firmware_table.json) (`--no-fetch-fw` skips it; a failure does not stop the build). A phone
+that holds a known firmware itself needs nothing: `qcom-sdr-fw-fetch` on the phone reads its own partition. Details:
+[`nura/card/README.md`](nura/card/README.md#the-modem-firmware).
+
 A computer for this needs `docker`, `fastboot`, `python3`, `e2fsprogs`, a card reader, and for the SoapySDR driver of the PC `cmake`,
 a C++ compiler and `libsoapysdr-dev`. The login of the Nura image is user `user`, password `147147` (the same for `sudo`).
 

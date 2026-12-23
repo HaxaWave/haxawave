@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-FileCopyrightText: 2026 Piotr Krysik
 # SPDX-License-Identifier: GPL-3.0-only
-# build_card.sh BASE.img KERNEL_OUT OUT.img [--sdr SDR_OUT | --no-sdr] [--lg-sim-unlock] [--ssh]   (OFFLINE, no root, nothing is mounted)
+# build_card.sh BASE.img KERNEL_OUT OUT.img [--sdr SDR_OUT | --no-sdr] [--lg-sim-unlock] [--ssh] [--no-fetch-fw] [--fw-cache DIR]   (no root, nothing is mounted)
 #
 # One card for every phone of this repository, from a Nura image and the kernel build of nura/kernel:
 #   boot partition   our kernel + initramfs + the device trees of every board + "stock" (the image's kernel: the way back)
@@ -17,6 +17,13 @@
 #   the root partition is grown to the whole card at the first boot (nura-grow-root.service)
 #   --lg-sim-unlock: the SIM lock of the LG Leon is off from the first boot: a unit of the first boot makes the unlocked modem
 #          image from the phone's own firmware (nura/lg-leon/sim-unlock; nothing of LG's is in the image) and the modem starts from it
+#   the modem firmware images the owner can take (nura/card/fetch_firmware.py: the Wileyfox's from the Internet Archive, the LG's
+#          V10z from lgrom.com with the owner's own browser; only the modem partition, ~30 MB each, checked against
+#          firmware_table.json) are tried first and, when they are in the cache, put on the card in /var/lib/qcom-sdr/fw/KEY/.
+#          A failure (no network, a daily limit, no browser) does not stop the build: that card simply has no image of its own,
+#          and a phone that holds a known firmware itself uses that one (qcom-sdr-fw-fetch on the phone). No firmware is distributed.
+#   --no-fetch-fw: do not try to fetch; images already in the cache are still put on the card.  --fw-cache DIR: the cache
+#          (default ${NURA_FW_CACHE:-~/.cache/nura/fw}).  --fw-keys "KEY KEY": which images to fetch (default: every one with a source)
 #   --ssh: sshd starts at boot (the image has it off until it is switched on in the phone's settings; for working without a
 #          screen. The password of the image is public: use it on a network you trust)
 # The result is checked part by part. Nothing is written to a card here: write_sd.sh does that, with the owner's consent.
@@ -24,9 +31,12 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); NURA=$(cd "$HERE/.." && pwd)
 BASE=$(readlink -f "${1:?usage: build_card.sh BASE.img KERNEL_OUT OUT.img [--sdr SDR_OUT | --no-sdr] [--lg-sim-unlock] [--ssh]}")
 K=$(readlink -f "${2:?}"); OUT=${3:?}; shift 3
-SSH=0; UNLOCK=0; SDR=${TMPDIR:-/tmp}/modem-fw-build/sdr; NOSDR=0
+SSH=0; UNLOCK=0; SDR=${TMPDIR:-/tmp}/modem-fw-build/sdr; NOSDR=0; FETCHFW=1; FWKEYS=""
+export NURA_FW_CACHE=${NURA_FW_CACHE:-$HOME/.cache/nura/fw}
 while [ $# -gt 0 ]; do
-  case "$1" in --ssh) SSH=1; shift ;; --lg-sim-unlock) UNLOCK=1; shift ;; --sdr) SDR=$2; shift 2 ;; --no-sdr) NOSDR=1; shift ;; *) echo "unknown option $1"; exit 1 ;; esac
+  case "$1" in --ssh) SSH=1; shift ;; --lg-sim-unlock) UNLOCK=1; shift ;; --sdr) SDR=$2; shift 2 ;; --no-sdr) NOSDR=1; shift ;;
+    --no-fetch-fw) FETCHFW=0; shift ;; --fw-cache) NURA_FW_CACHE=$(readlink -m "$2"); export NURA_FW_CACHE; shift 2 ;; --fw-keys) FWKEYS=$2; shift 2 ;;
+    *) echo "unknown option $1"; exit 1 ;; esac
 done
 REL=$(cat "$K/kernelrelease")
 if [ "$NOSDR" = 0 ]; then
@@ -72,6 +82,18 @@ install -m 755 "$REPO/hotpatch/hotpatch-apply" "$S/usr/local/bin/hotpatch-apply"
 install -m 644 "$REPO/sdr/sdr-sdrd.service" "$S/etc/systemd/system/sdr-sdrd.service"
 for m in "$REPO"/hotpatch/manifests/*/; do cp -a "$m" "$S/usr/lib/hotpatch/$(basename "$m")"; done
 fi
+# the modem firmware images of the owner's phones: fetched (failure is not fatal) and taken from the cache
+FW=$T/fw; mkdir -p "$FW"
+if [ "$FETCHFW" = 1 ]; then
+  [ -n "$FWKEYS" ] || FWKEYS=$(python3 "$HERE/fetch_firmware.py" keys --public)
+  echo "== firmware images: $(echo $FWKEYS) (cache $NURA_FW_CACHE)"
+  for k in $FWKEYS; do python3 "$HERE/fetch_firmware.py" fetch "$k" || echo "!! $k not fetched: the card is made without it (nothing stops)"; done
+fi
+NFW=0
+for k in $(python3 "$HERE/fetch_firmware.py" keys); do
+  if d=$(python3 "$HERE/fetch_firmware.py" path "$k"); then mkdir -p "$FW/$k"; cp "$d"/modem.* "$d"/mba.mbn "$d"/SOURCE.txt "$FW/$k/" 2>/dev/null; chmod 700 "$FW/$k"; NFW=$((NFW + 1)); echo "   on the card: $k"; fi
+done
+[ "$NFW" -gt 0 ] || echo "   no firmware image on this card (a phone that holds a known firmware uses its own; see nura/card/README.md)"
 OPS=(--tree "$T/mods/$REL:/usr/lib/modules/$REL"
      --link ../nura-grow-root.service:/etc/systemd/system/multi-user.target.wants/nura-grow-root.service
      --tree "$T/rootfs:/" --tree "$HERE/overlay:/"
@@ -80,6 +102,8 @@ OPS=(--tree "$T/mods/$REL:/usr/lib/modules/$REL"
      --link ../sdr-tty-closing-wait.service:/etc/systemd/system/multi-user.target.wants/sdr-tty-closing-wait.service
      # a unit of the image that fails at every boot, masked: the socket of PipeWire's PulseAudio has no service (the image runs PulseAudio)
      --link /dev/null:/etc/systemd/user/pipewire-pulse.socket)
+OPS+=(--file "$HERE/firmware_table.json:/usr/share/nura/firmware_table.json")
+[ "$NFW" = 0 ] || OPS+=(--tree "$FW:/var/lib/qcom-sdr/fw")
 [ "$NOSDR" = 1 ] || OPS+=(--tree "$S:/" --link ../sdr-sdrd.service:/etc/systemd/system/multi-user.target.wants/sdr-sdrd.service)
 [ "$SSH" = 0 ] || OPS+=(--link /usr/lib/systemd/system/sshd.service:/etc/systemd/system/multi-user.target.wants/sshd.service)
 # The SIM lock of the LG Leon: the tool is on every card (it is the phone's own firmware that is patched, on the phone); with

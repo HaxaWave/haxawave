@@ -1,0 +1,56 @@
+{
+  "_comment": [
+    "The modem firmware images this project knows: which phone, how to recognise the image, which hotpatch manifest runs on it,",
+    "and where the owner can get it. Used by nura/card/fetch_firmware.py (on the PC, when a card is made) and by",
+    "qcom-sdr-fw-fetch (on the phone, from the phone's own modem partition).",
+    "We do not distribute any firmware: an image is taken by the owner, from the owner's phone or from the public source named",
+    "here, and is accepted only when sha256 of its modem.mdt equals the value below (modem.mdt holds the hash of every segment,",
+    "so it identifies the whole image).",
+    "source.type: 'partition' = only the phone's own modem partition; 'zip-range' = a ZIP on the web, one member read with",
+    "HTTP range requests (the whole ZIP is never downloaded), a FAT image inside; 'lgrom' = a KDZ of lgrom.com, whose link",
+    "is made by the owner's own browser (an invisible reCAPTCHA v3), and of which only the modem partition is read."
+  ],
+  "images": {
+    "wileyfox-cyanogen-12.1.1": {
+      "phone": "longcheer,l8150",
+      "name": "Wileyfox Swift, Cyanogen OS 12.1.1 (YOG7DAS2FI), modem of Aug 2015",
+      "modem_mdt_sha256": "1461a492d2796fc2818c18c9e39abc70ebff6e483bb30e653e3f951382408c6a",
+      "mba_sha256": "6a195d43e2083283dda48ace83362f23510cc37aa2950faa01a7c2c513dfe2dd",
+      "manifest": "stock_wileyfox",
+      "source": {
+        "type": "zip-range",
+        "url": "https://web.archive.org/web/20160528105050id_/http://builds.cyngn.com/factory/crackling/cm-12.1-YOG7DAS2FI-crackling-signed-fastboot-07863145a7.zip",
+        "member": "NON-HLOS.bin",
+        "fat_dir": "image",
+        "note": "builds.cyngn.com is gone; the Internet Archive keeps the file (741 MB, range requests work, the member is 30 MB)"
+      }
+    },
+    "lg-h340n-v10b": {
+      "phone": "lg,c50",
+      "name": "LG-H340n V10b (MPSS.DPM.2.0.c11-00005, LGH340nAT-00-V10b-GLOBAL-COM-MAR-23-2015)",
+      "modem_mdt_sha256": "f220476228d0598bee936cf183a9533592aff11fd390513f7ed8be15599670f2",
+      "manifest": "stock_lg",
+      "unlock_signature": "lg-h340n-v10b",
+      "source": {
+        "type": "partition",
+        "note": "no public source of this version is left (LG's servers are gone, the mirrors start at V10z): the phone's own modem partition"
+      }
+    },
+    "lg-h340n-v10z": {
+      "phone": "lg,c50",
+      "name": "LG-H340n V10z (MPSS.DPM.2.0.c11-00018, LGH340nAT-00-V10z-GLOBAL-COM-NOV-26-2015)",
+      "modem_mdt_sha256": "f4cdee113bb6cbb6e9fa5748b41a5cef35939a890905ec1f3f3ed39009b95a87",
+      "manifest": "stock_lg_v10z",
+      "unlock_signature": "lg-h340n-v10z",
+      "source": {
+        "type": "lgrom",
+        "page": "https://lgrom.com/firmware/LGH340N/ORE/H34010F_00/2591",
+        "post": {"id": "2591", "model_code": "LGH340N", "region": "ORE", "sw_version": "H34010F_00", "type": "downloadDirect"},
+        "recaptcha_sitekey": "6LeGqaccAAAAALfEKKc9iRVjle7rR5MtOh4N93Bd",
+        "kdz_size": 1074136649,
+        "dz_in_kdz": "H340n10z_00.dz",
+        "note": "lgrom lists this file as H340n10f_00.kdz (region ORE); it holds the V10z build"
+      }
+    }
+  }
+}

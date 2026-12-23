@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-3.0-only
+"""qcom-sdr-fw-fetch status|fetch|use [KEY]   (run as root, on the phone, from a Nura card; no network, no browser)
+
+The modem firmware of THIS phone: the script reads the phone's own modem partition (read only), recognises the model from
+the device tree and the image from sha256 of its modem.mdt (nura/card/firmware_table.json, installed as
+/usr/share/nura/firmware_table.json), and keeps what it knows on the card, in /var/lib/qcom-sdr/fw/KEY/. Nothing is written to
+the phone's eMMC, and nothing is downloaded: an image the phone does not hold itself is made on the PC when the card is made
+(nura/card/fetch_firmware.py puts it in the same store).
+
+  status      the model, the image in the partition (known or not), the images in the store, and the one the modem uses
+  fetch       copy the image of the partition into the store when the table knows it for this model and a hotpatch manifest
+              of that image is installed (without the manifest the sample stream could not start)
+  use [KEY]   make the modem start from the stored image KEY (default: the only stored image of this model that has a
+              manifest) from the next boot, instead of the partition: FW_DIR of /etc/qcom-sdr/modem-fw.conf and sdrd's
+              FIRMWARE=custom (qcom-sdr-switch-fw). `use stock` goes back to the partition.
+The SIM lock of the LG Leon is a separate step: qcom-sdr-lg-sim-unlock (it takes its image from the partition, or from this store)."""
+import hashlib, json, os, shutil, subprocess, sys
+
+R = os.environ.get("NURA_ROOT", "")
+TABLE_PATH = os.environ.get("NURA_FW_TABLE", R + "/usr/share/nura/firmware_table.json")
+STOCK = R + "/run/msm-firmware-loader/mnt/modem/image"
+STORE = R + "/var/lib/qcom-sdr/fw"
+HOTPATCH = R + "/usr/lib/hotpatch"
+CONF = R + "/etc/qcom-sdr/modem-fw.conf"
+
+
+def say(msg):
+    print("qcom-sdr-fw-fetch: %s" % msg)
+
+
+def table():
+    try:
+        return json.load(open(TABLE_PATH))["images"]
+    except OSError:
+        sys.exit("no %s: the card was made without the firmware table" % TABLE_PATH)
+
+
+def model():
+    try:
+        return open(R + "/proc/device-tree/compatible", "rb").read().split(b"\0")[0].decode()
+    except OSError:
+        sys.exit("no device tree here: is this a phone?")
+
+
+def sha_mdt(d):
+    p = os.path.join(d, "modem.mdt")
+    return hashlib.sha256(open(p, "rb").read()).hexdigest() if os.path.exists(p) else None
+
+
+def identify(d, tab, phone):
+    """(key, entry) of the image in directory d among the images of this phone, or (None, None)."""
+    h = sha_mdt(d)
+    for k, v in tab.items():
+        if v["phone"] == phone and v["modem_mdt_sha256"] == h:
+            return k, v
+    return None, None
+
+
+def manifest_ok(entry):
+    return os.path.isdir(os.path.join(HOTPATCH, entry["manifest"]))
+
+
+def stored(tab, phone):
+    out = []
+    if os.path.isdir(STORE):
+        for k in sorted(os.listdir(STORE)):
+            if k in tab and tab[k]["phone"] == phone and sha_mdt(os.path.join(STORE, k)) == tab[k]["modem_mdt_sha256"]:
+                out.append(k)
+    return out
+
+
+def conf_get():
+    try:
+        for l in open(CONF):
+            if l.startswith("FW_DIR="):
+                return l.strip().split("=", 1)[1]
+    except OSError:
+        pass
+    return None
+
+
+def cmd_status(tab, phone):
+    print("phone model: %s" % phone)
+    known = [k for k, v in tab.items() if v["phone"] == phone]
+    if not known:
+        print("the table knows no firmware of this model")
+    if not os.path.isdir(STOCK):
+        print("the modem partition is not mounted (%s): is the modem service up?" % STOCK)
+    else:
+        k, v = identify(STOCK, tab, phone)
+        h = sha_mdt(STOCK)
+        if k:
+            print("modem partition: %s  [%s, manifest %s %s]" % (v["name"], k, v["manifest"], "installed" if manifest_ok(v) else "NOT installed"))
+        else:
+            print("modem partition: not an image the table knows (modem.mdt sha256 %s...); hotpatch needs one of: %s" % ((h or "?")[:16], ", ".join(known) or "-"))
+    s = stored(tab, phone)
+    print("stored on the card: %s" % (", ".join(s) if s else "nothing"))
+    fw = conf_get()
+    print("the modem starts from: %s" % (fw if fw else "the partition (stock)"))
+
+
+def cmd_fetch(tab, phone):
+    if not os.path.isdir(STOCK):
+        sys.exit("the modem partition is not mounted (%s): is the modem service up?" % STOCK)
+    k, v = identify(STOCK, tab, phone)
+    if not k:
+        known = [x for x, e in tab.items() if e["phone"] == phone]
+        say("the partition holds an image the table does not know (modem.mdt %s...)." % (sha_mdt(STOCK) or "?")[:16])
+        if known:
+            say("the images of this model are: %s - make one on the PC with nura/card/fetch_firmware.py when the card is made." % ", ".join(known))
+        return 1
+    if not manifest_ok(v):
+        say("%s is in the partition, but its hotpatch manifest %s is not installed: the stream could not start on it" % (k, v["manifest"]))
+        return 1
+    dst = os.path.join(STORE, k)
+    if k in stored(tab, phone):
+        say("%s is stored already: %s" % (k, dst))
+        return 0
+    tmp = dst + ".part"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp, mode=0o700)
+    for n in sorted(os.listdir(STOCK)):
+        if n.startswith("modem.") or n == "mba.mbn":
+            shutil.copy(os.path.join(STOCK, n), os.path.join(tmp, n))
+    if sha_mdt(tmp) != v["modem_mdt_sha256"]:
+        shutil.rmtree(tmp, ignore_errors=True)
+        sys.exit("the copy does not match the table: nothing stored")
+    shutil.rmtree(dst, ignore_errors=True)
+    os.rename(tmp, dst)
+    say("%s copied from the partition (read only) to %s" % (k, dst))
+    return 0
+
+
+def run(*a):
+    return subprocess.run(list(a), check=False)
+
+
+def cmd_use(tab, phone, key):
+    if key == "stock":
+        try:
+            lines = [l for l in open(CONF) if not l.startswith("FW_DIR=")]
+            open(CONF, "w").writelines(lines)
+        except OSError:
+            pass
+        run("qcom-sdr-switch-fw", "use", "stock")
+        say("the modem starts from the partition from the next boot")
+        return 0
+    s = stored(tab, phone)
+    if key is None:
+        ok = [k for k in s if manifest_ok(tab[k])]
+        if len(ok) != 1:
+            sys.exit("name the image: %s" % (", ".join(ok) if ok else "none is stored for this model (qcom-sdr-fw-fetch fetch, or make the card with fetch_firmware.py)"))
+        key = ok[0]
+    if key not in s:
+        sys.exit("%s is not stored for this model (stored: %s)" % (key, ", ".join(s) or "nothing"))
+    if not manifest_ok(tab[key]):
+        sys.exit("the hotpatch manifest %s of %s is not installed" % (tab[key]["manifest"], key))
+    d = os.path.join(STORE, key)
+    os.makedirs(os.path.dirname(CONF), exist_ok=True)
+    lines = [l for l in (open(CONF).readlines() if os.path.exists(CONF) else []) if not l.startswith("FW_DIR=")]
+    lines.append("FW_DIR=%s\n" % d)
+    open(CONF, "w").writelines(lines)
+    run("qcom-sdr-switch-fw", "use", "custom")
+    run("systemctl", "enable", "qcom-sdr-modem-fw.service")
+    say("the modem starts from %s from the next boot (reboot the phone)" % d)
+    return 0
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] not in ("status", "fetch", "use"):
+        print(__doc__.split("\n\n")[0]); sys.exit(2)
+    if not R and os.geteuid() != 0 and sys.argv[1] != "status":
+        sys.exit("run as root")
+    tab, phone = table(), model()
+    c = sys.argv[1]
+    if c == "status":
+        return cmd_status(tab, phone)
+    if c == "fetch":
+        return cmd_fetch(tab, phone)
+    return cmd_use(tab, phone, sys.argv[2] if len(sys.argv) > 2 else None)
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

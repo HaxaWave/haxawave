@@ -35,6 +35,14 @@ PY = sys.executable
 # Another firmware build: add an entry here (easiest after `discover` and a check with a disassembler).
 SIGS = [
     {
+        "name": "lg-h340n-v10z",
+        "desc": "LG-H340n (c50) V10z, MPSS.DPM.2.0.c11-00018 (the build lgrom.com serves as 10f; V11a is another link)",
+        "v6c": {"file": "modem.b17", "seg_va": 0xC080A000, "va": 0xC0E7B4B4,
+                "orig": "11400078004010915fe2a148",
+                "patched": "114000786040007800c2b0a1",
+                "why": "check_status: the common epilogue -> output_result->lock_state = 3 (the return register is r17 here, r20 in V10b)"},
+    },
+    {
         "name": "lg-h340n-v10b",
         "desc": "LG-H340n (c50) V10b, MPSS.DPM.2.0.c11-00005, variant EAAAANWZQ",
         "v6c": {"file": "modem.b17", "seg_va": 0xC0826000, "va": 0xC0ED524C,

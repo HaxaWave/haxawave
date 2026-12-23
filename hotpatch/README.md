@@ -127,6 +127,8 @@ Known caves (both run live):
 | image | fingerprint | cave | what it is |
 |---|---|---|---|
 | stock, Wileyfox Swift | `ad752b85c6a83edc` | `0xC10BCBD8`, 5028 B | `rmnet_sm_init`, never called; scratch `0xC10BCFD8`; no reference by either method. (`0xC09912AC` before: live code - see above) |
+| stock, LG Leon V10b (`MPSS.DPM.2.0.c11-00005`) | `7d031ee9852dd0e3` | see `manifests/stock_lg/` | the phone's own partition; no public source is left |
+| stock, LG Leon V10z (`c11-00018`, 26.11.2015) | `2fe4b0ea97b06552` | `0xc0d2d96c`, 3708 B | checked by `verify_cave.py`; handler `0xc0dec760`; the addresses are in `manifests/stock_lg_v10z/ftm_thread.json` |
 | our build (the phone's custom image) | `f4b7ad5d2f10cc5e` | `0xc0e85ae4`, 4156 B | `qmi_pbm_if_write_record`, never called; scratch `0xc0e85ee4`; no reference at all |
 
 An image whose dead code comes in two pieces can take the scratch elsewhere
@@ -195,7 +197,7 @@ restart, so every slot is written on every apply.
 **Finding the manifest.** Several firmwares can be installed at once, one
 directory each under `/usr/lib/hotpatch/<name>/` (`stock`, `custom`); the
 manifests of the stock firmware of each supported phone are in `manifests/`: `stock_wileyfox/` (the Wileyfox Swift's modem,
-fingerprint `ad752b85c6a83edc`) and `stock_lg/` (the LG Leon's factory V10b firmware, `7d031ee9852dd0e3`). The Nura card
+fingerprint `ad752b85c6a83edc`), `stock_lg/` (the LG Leon's factory V10b firmware, `7d031ee9852dd0e3`) and `stock_lg_v10z/` (its V10z, `2fe4b0ea97b06552`). The Nura card
 (`../nura/card`) carries all of them. Without
 `--dir`, `hotpatch-apply` looks at the firmware in memory: the manifest whose
 addresses hold either its snapshot of the original code (`orig32` of the handler

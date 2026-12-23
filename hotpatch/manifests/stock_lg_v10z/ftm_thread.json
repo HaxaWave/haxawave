@@ -1,0 +1,190 @@
+{
+  "fingerprint": "2fe4b0ea97b06552",
+  "iat": {
+    "base": "0x08600f54",
+    "nslots": 10,
+    "entries": [
+      {
+        "slot": 0,
+        "macro": "IAT_MODEM_MEM_ALLOC",
+        "symbol": "modem_mem_alloc",
+        "method": "manual",
+        "va": 3228208152
+      },
+      {
+        "slot": 1,
+        "macro": "IAT_MODEM_MEM_FREE",
+        "symbol": "modem_mem_free",
+        "method": "manual",
+        "va": 3228212908
+      },
+      {
+        "slot": 2,
+        "macro": "IAT_RFLTE_NV_SET_CARD_DEFAULTS",
+        "symbol": "rflte_nv_set_card_defaults",
+        "method": "manual",
+        "va": 3235308132
+      },
+      {
+        "slot": 3,
+        "macro": "IAT_WTR4905_CALC_PLL_PROGRAMMING",
+        "symbol": "_ZN29wtr4905_common_instance_class20calc_pll_programmingEyth23wtr4905_pll_config_typeh31wtr4905_pll_dsmsign_thrsld_typehP35wtr4905_pll_programming_values_type",
+        "method": "manual",
+        "va": 3238994916
+      },
+      {
+        "slot": 4,
+        "macro": "IAT_RFLM_CCS_SEND_COMMON_RF_EVENT",
+        "symbol": "rflm_ccs_send_common_rf_event",
+        "method": "manual",
+        "va": 3235513376
+      },
+      {
+        "slot": 5,
+        "macro": "IAT_QURT_SYSCLOCK_GET_HW_TICKS",
+        "symbol": "qurt_sysclock_get_hw_ticks",
+        "method": "manual",
+        "va": 3240561552
+      },
+      {
+        "slot": 6,
+        "macro": "IAT_RF_CCS_TRANSACTION_DONE",
+        "symbol": "rf_ccs_transaction_done",
+        "method": "reference",
+        "va": 3266468080
+      },
+      {
+        "slot": 7,
+        "macro": "IAT_MC_QTAIL",
+        "symbol": "@MODEMFW_351565538",
+        "method": "reference",
+        "va": 3264169172
+      },
+      {
+        "slot": 8,
+        "macro": "IAT_MC_ENQ",
+        "symbol": "@MODEMFW_344953589",
+        "method": "code",
+        "va": 3229230084
+      },
+      {
+        "slot": 9,
+        "macro": "IAT_QURT_MAPPING_CREATE",
+        "symbol": "qurt_mapping_create",
+        "method": "code",
+        "va": 3240558132
+      }
+    ]
+  },
+  "resolved": {
+    "ftm_common_get_thermistor_read": {
+      "va": 3235825504,
+      "size": 420,
+      "ref_va": 3244994048,
+      "info": "{'votes': 23, 'score': '73/105', 'predicted': 105, 'prologue': True, 'skipped': 55}",
+      "orig32": "104001f5901cf4eb03421db0e2410078947e180c04c7c04900401db0360a3dea"
+    },
+    "ftm_common_get_aclr": {
+      "va": 3235043692,
+      "size": 1024,
+      "ref_va": 3251125664,
+      "info": "manual (dead code: the entry's budget)",
+      "orig32": "2a552e5b3fc09da08a45fd5b10c0607038400000304000108860807e11f4807e"
+    },
+    "qurt_thread_create": {
+      "va": 3240557236,
+      "size": 196,
+      "ref_va": 3252541396,
+      "info": "{'votes': 27, 'score': '41/49', 'predicted': 49, 'prologue': True, 'skipped': 14}"
+    },
+    "qurt_mem_cache_cleaninvall": {
+      "va": 3228177804,
+      "size": 20,
+      "ref_va": 3230174976,
+      "info": "{'votes': 4, 'score': '5/5', 'predicted': 5, 'prologue': True, 'skipped': 0}"
+    },
+    "qurt_timer_sleep": {
+      "va": 3240656784,
+      "size": 120,
+      "ref_va": 3252641104,
+      "info": "{'votes': 9, 'score': '23/30', 'predicted': 30, 'prologue': True, 'skipped': 14}"
+    },
+    "modem_mem_alloc": {
+      "va": 3228208152,
+      "size": 60,
+      "ref_va": 3252926820,
+      "info": "manual"
+    },
+    "modem_mem_free": {
+      "va": 3228212908,
+      "size": 12,
+      "ref_va": 3252927400,
+      "info": "manual"
+    },
+    "rflte_nv_set_card_defaults": {
+      "va": 3235308132,
+      "size": 2800,
+      "ref_va": 3244547588,
+      "info": "manual"
+    },
+    "_ZN29wtr4905_common_instance_class20calc_pll_programmingEyth23wtr4905_pll_config_typeh31wtr4905_pll_dsmsign_thrsld_typehP35wtr4905_pll_programming_values_type": {
+      "va": 3238994916,
+      "size": 328,
+      "ref_va": 3250964520,
+      "info": "manual"
+    },
+    "@MODEMFW_344953589": {
+      "va": 3229230084,
+      "size": 128,
+      "ref_va": 3231509252,
+      "info": "{'votes': 13, 'score': '21/32', 'predicted': 32, 'prologue': True, 'skipped': 10}"
+    },
+    "qurt_mapping_create": {
+      "va": 3240558132,
+      "size": 60,
+      "ref_va": 3252542292,
+      "info": "{'votes': 9, 'score': '15/15', 'predicted': 15, 'prologue': True, 'skipped': 6}"
+    },
+    "rf_hal_bus_wait_for_ccs_to_return": {
+      "va": 3228265696,
+      "size": 96,
+      "ref_va": 3244770144,
+      "info": "{'votes': 6, 'score': '12/24', 'predicted': 24, 'prologue': True, 'skipped': 0}",
+      "anchor": true
+    }
+  },
+  "constants": {
+    "ctrl_magic": 1480737874,
+    "gp": "0x0"
+  },
+  "thread": {
+    "cave": "0xc0d2d96c",
+    "entry_budget": 1024,
+    "scratch": "0xc0d2dd6c",
+    "scratch_bytes": 2048,
+    "disc_magic64": "0x3153494456415748",
+    "state_file": "/run/sdr/hotpatch_thread",
+    "window_bytes": "0x800000",
+    "map_bytes": "0x400000",
+    "map_pa_word": "0x08600f7c",
+    "ring_off": "0x100000"
+  },
+  "built": {
+    "entry": {
+      "file": "ftm_thread_entry.bin",
+      "va": 3235043692,
+      "entry_point": 3235043696,
+      "size": 812
+    },
+    "stub": {
+      "file": "ftm_thread_stub.bin",
+      "va": 3235825504,
+      "size": 148
+    },
+    "trampoline": {
+      "file": "ftm_trampoline.bin",
+      "entry": 0,
+      "size": 160
+    }
+  }
+}

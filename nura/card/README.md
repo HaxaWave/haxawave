@@ -20,7 +20,7 @@ bash nura/card/write_sd.sh card.img /dev/<card> <sectors>                # the o
 The sample stream is on the card from the first boot (below): `--sdr DIR` names the output of `sdr/build.sh` (default `${TMPDIR:-/tmp}/modem-fw-build/sdr`),
 `--no-sdr` leaves it out. `--lg-sim-unlock` takes the SIM lock of the LG Leon off at the first boot (`../lg-leon/README.md`, "The SIM lock").
 `--ssh` starts `sshd` at boot: the image has it off until the phone's settings switch it on (System, Secure Shell), and its password
-is public.
+is public. `--no-fetch-fw` / `--fw-cache DIR` / `--fw-keys "KEY ..."` concern the modem firmware ([below](#the-modem-firmware)).
 
 Nothing here needs root: the images are made and checked with `mke2fs -d` and `debugfs`.
 
@@ -63,8 +63,8 @@ command starts the phone's own system. `tests/test_boot_from_ram.sh` tests the s
 * **The sample stream** (`--sdr`; what `sdr/install.sh` does on a phone): `/usr/lib/sdr`, `hotpatch-apply`, `sdr-sdrd.service`
   enabled, and the hotpatch manifest of **every** supported phone, `hotpatch/manifests/*` in `/usr/lib/hotpatch/`
   (`hotpatch-apply` takes the one that matches the modem firmware in memory: without the manifest of a phone its stream cannot
-  start). At boot the thread is started without a modem restart, so the stream works from the first boot. The firmware stays the
-  phone's own: the card does not carry any modem firmware.
+  start). At boot the thread is started without a modem restart, so the stream works from the first boot. The card carries no
+  modem firmware of ours or of anybody's: what it holds, if anything, is what the owner fetched when making it ([below](#the-modem-firmware)).
 * **The whole card is used** from the first boot: `nura-grow-root.service` grows the root partition (the last one) up to the end
   of the card, online, once. It works only on an SD card (never on the phone's eMMC), keeps the start of the partition, and saves
   the old table to `/var/lib/nura/partition-table-before-grow.sfdisk`.
@@ -73,6 +73,40 @@ command starts the phone's own system. `tests/test_boot_from_ram.sh` tests the s
 the kernel or of `mkinitfs` makes `boot-deploy` write the boot menu and the device tree of that phone. The card has
 `/etc/deviceinfo` (no menu, no `boot.img` generated) and keeps its device trees in `/haxawave`, where nothing else writes; an
 update writes only `vmlinuz` and `initramfs` (the label `stock`).
+
+## The modem firmware
+
+The sample stream needs one of the modem firmware images the hotpatch manifests were made for (`hotpatch/manifests/`); the
+images and where each can be had are in [`firmware_table.json`](firmware_table.json). **Nothing of the sort is distributed**:
+the owner takes it, from the owner's own phone or from the public source named there, and an image is accepted only when sha256 of its
+`modem.mdt` (it holds the hash of every segment) equals the table's value.
+
+**On the PC, when the card is made** - `build_card.sh` runs `fetch_firmware.py` first (`--no-fetch-fw` skips it):
+
+```
+python3 nura/card/fetch_firmware.py list                        # the images, the phone of each, where from
+python3 nura/card/fetch_firmware.py fetch wileyfox-cyanogen-12.1.1 lg-h340n-v10z     # or: fetch --phone lg,c50
+python3 nura/card/fetch_firmware.py fetch lg-h340n-v10z --kdz H340n10f_00.kdz        # a KDZ the owner already has
+```
+
+It reads only the **modem partition** (about 30 MB) out of a 0.7-1.1 GB ZIP or KDZ, with HTTP range requests; the file is never
+downloaded whole. The Wileyfox's comes from the factory ZIP that the Internet Archive keeps (the maker's server is gone). The
+LG's comes from lgrom.com, whose download page has an *invisible* reCAPTCHA v3: nothing is typed or clicked; the script opens the page
+in the owner's Chrome/Chromium with a throw-away profile, the page gets its token by itself after a few seconds, and the link the page
+gives is used for the range requests (the link is not kept). If the site ever wants a person (a captcha that is not invisible, or one that
+refuses the browser), the script does not give up and solves nothing itself: the browser window stays open, a notification says so, the
+owner solves the captcha and presses the page's download button, and the script takes the link from the page's own answer (`--wait SECONDS`,
+default 600, `0` = do not wait; the browser is forbidden to download the file itself). Needs `mtools`, `git` (for `kdztools`, pinned) and a Chromium-family
+browser for the LG. The result goes to the cache (`~/.cache/nura/fw/KEY/`, `NURA_FW_CACHE`) and from there onto the card, in
+`/var/lib/qcom-sdr/fw/KEY/`. A failure (no network, a daily limit of the host - Cloudflare error 1027, no browser) does not stop the
+build: the card is made without that image and says so.
+
+**On the phone** - `qcom-sdr-fw-fetch status|fetch|use` (no network, no browser: the phone does not have the memory for one - an
+empty Epiphany takes 420-620 MB of 867): it recognises the model from the device tree and the image in the phone's **own** modem
+partition (read only), and `fetch` keeps a copy of a known one in the same store. `use KEY` makes the modem start from a stored image
+at the next boot, `use stock` goes back to the partition. A phone whose partition holds an image the table does not know is told which
+images its model has, and that one is made on the PC. The SIM lock of the LG Leon is a separate step (`../lg-leon/README.md`): it
+unlocks a copy of the phone's own firmware (V10b, V10z), or - when the phone holds another version - an image of this store.
 
 ## What the boot log says
 
@@ -144,5 +178,8 @@ To use an image of another release or interface: `NURA_RELEASE`, `NURA_UI`, `NUR
 ## Tests
 
 `tests/test_board_setup.sh` (the board selection on a copy of the tree: a good board, a phone without EFS, an unknown board,
-`/var/lib/rmtfs` as a real directory, the audio and desktop settings, a second run), `tests/test_efs.sh` (`nura-efs` on fake phones) and `tests/test_bake_rootfs.sh` (files, trees, links, removal, modes,
+`/var/lib/rmtfs` as a real directory, the audio and desktop settings, a second run), `tests/test_efs.sh` (`nura-efs` on fake phones), `tests/test_fetch_firmware.sh` (`fetch_firmware.py` against a local server with
+range requests: the image is taken and checked, the ZIP is not downloaded whole, a wrong hash writes nothing), `tests/test_fetch_captcha.sh` (the link of an lgrom-like page in a headless Chrome: invisible captcha,
+a captcha a person solves, nobody solves it; skipped without Chrome), `tests/test_fw_fetch.sh`
+(`qcom-sdr-fw-fetch` on a copy of the tree) and `tests/test_bake_rootfs.sh` (files, trees, links, removal, modes,
 read-back and `e2fsck` on a small image).
