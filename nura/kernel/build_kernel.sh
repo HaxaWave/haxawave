@@ -48,7 +48,7 @@ cp "$NURA"/*/kernel/patches/0[1-9][0-9][0-9]-*.patch "$W/patches/"
 cp -r "$HERE/modules/." "$W/modules/"
 cp "$HERE/kbuild_inner.sh" "$W/kbuild_inner.sh"
 echo "[3/4] building in a debian:trixie container (aarch64 cross toolchain)"
-"${DOCKER[@]}" run --rm --network host -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e APT_MIRROR="${APT_MIRROR:-}" \
+"${DOCKER[@]}" run --rm --network host -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e APT_MIRROR="${APT_MIRROR:-}" -e DTBS="${DTBS:-}" \
   -v "$W":/work -w /work debian:trixie bash /work/kbuild_inner.sh > "$W/build.log" 2>&1 || { tail -30 "$W/build.log"; exit 1; }
 tail -6 "$W/build.log"
 echo "[4/4] output:"; ls -la "$W/out"

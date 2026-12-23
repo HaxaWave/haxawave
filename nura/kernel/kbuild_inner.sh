@@ -14,8 +14,12 @@ apt-get update -qq
 apt-get install -y -qq patch gcc-aarch64-linux-gnu make bc flex bison libssl-dev libelf-dev python3 \
     xz-utils zstd perl cpio kmod device-tree-compiler llvm >/dev/null
 cd /work/src
-# the boards whose device trees are built and shipped (the names of the files in arch/arm64/boot/dts/qcom)
+# the boards whose device trees are built and shipped (the names of the files in arch/arm64/boot/dts/qcom).
+# DTBS=all: every device tree of the msm8916 family, the ones that Nura's generic port (device-qcom-msm8916) lists
 DTBS=${DTBS:-msm8916-lg-c50 msm8916-longcheer-l8150}
+if [ "$DTBS" = all ]; then
+    DTBS=$(cd arch/arm64/boot/dts/qcom && ls msm8*16-*.dts msm8*39-*.dts apq8016-*.dts apq8039-*.dts | sed 's/\.dts$//' | tr '\n' ' ')
+fi
 RELEASE_SUFFIX=${RELEASE_SUFFIX:--msm8916-haxawave}
 
 echo "== patches"
