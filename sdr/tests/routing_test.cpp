@@ -17,14 +17,13 @@
 
 static int g_failed = 0;
 
-static void setblobs(std::initializer_list<const char*> names, int nfam)
+static void setblobs(std::initializer_list<const char*> names)
 {
     g_nblobs = 0;
     for (const char* n : names) {
         snprintf(g_blobs[g_nblobs].name, sizeof g_blobs[0].name, "%s", n);
         g_nblobs++;
     }
-    g_nfam = nfam;
 }
 
 struct Want {
@@ -73,7 +72,7 @@ int main()
         g_sdrd_conf = "/tmp/routing_test_sdrd.conf";
     }
     printf("[1] every program (a custom build): all bands, all free ranges\n");
-    setblobs({ "reg_read", "reg_write", "mem_alloc", "mcdma", "ccs_replay", "pll_calc", "nv_bands" }, 2);
+    setblobs({ "reg_read", "reg_write", "mem_alloc", "mcdma", "ccs_replay", "pll_calc", "nv_bands" });
     const Want full[] = { { 806, 20, 0, 6300 },    { 869, 27, 0, 9209 },     { 935, 8, 0, 3550 },
                            { 1842.5, 0, "b3", 0 },  { 1879, 0, "b3", 0 },      { 2140, 4, 0, 2250 },
                            { 2650, 7, 0, 3050 } };
@@ -84,7 +83,7 @@ int main()
     g_failed += offered != core;
 
     printf("[2] no nv_bands, ccs_replay present: factory bands only, the rest by script where one exists\n");
-    setblobs({ "reg_read", "reg_write", "mem_alloc", "mcdma", "ccs_replay", "pll_calc" }, 2);
+    setblobs({ "reg_read", "reg_write", "mem_alloc", "mcdma", "ccs_replay", "pll_calc" });
     const Want no_nv[] = { { 806, 20, 0, 6300 },   { 869, 0, "b20", 0 },      { 935, 0, "b20", 0 },
                             { 1842.5, 0, "b3", 0 }, { 1879, 0, "b3", 0 },      { 2140, 0, "b3", 0 },
                             { 2650, 7, 0, 3050 } };
@@ -95,7 +94,7 @@ int main()
     g_failed += offered != 3;
 
     printf("[3] neither (the stock image with only the stream's own programs)\n");
-    setblobs({ "reg_read", "reg_write", "mem_alloc", "mcdma" }, 2);
+    setblobs({ "reg_read", "reg_write", "mem_alloc", "mcdma" });
     const Want bare[] = { { 806, 20, 0, 6300 },   { 869, -1, 0, 0 },          { 935, -1, 0, 0 },
                            { 1842.5, 3, 0, 1575 }, { 1879, 3, 0, 1940 },       { 2140, -1, 0, 0 },
                            { 2650, 7, 0, 3050 } };

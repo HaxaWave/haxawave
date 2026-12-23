@@ -47,7 +47,7 @@ command starts the phone's own system. `tests/test_boot_from_ram.sh` tests the s
 |---|---|
 | `nura_base.img` | a Nura image with an interface (MBR, p1 `pmOS_boot` ext2, p2 `pmOS_root` ext4): `fetch_base.sh`, see below |
 | `KBUILD/out` | the output of `nura/kernel/build_kernel.sh` |
-| `SDRW/sdr` | the output of `sdr/build.sh`: `sdrd`, `sample_server`, `dsp_blobs.bin`, `wtr_luts.bin`, `ccs_tune.bin` |
+| `SDRW/sdr` | the output of `sdr/build.sh`: `sdrd`, `sample_server`, `dsp_blobs.bin`, `wtr_luts.bin` |
 
 ## What the card holds
 

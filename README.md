@@ -487,5 +487,5 @@ an SPDX identifier. Exceptions:
   `nura/kernel/modules/lm3632_bl` are GPL-2.0-only, like the kernel itself (`LICENSES/GPL-2.0-only.txt`);
 - `firmware/patches/`: the lines the patches add are GPL-3.0-only, the code they
   modify belongs to its owners;
-- `sdr/data/ccs_tune.bin` is register data taken from the stock modem firmware
-  and is not covered by this license.
+- the tuning scripts in `sdr/ccs_tune_tables.h` are register data taken from the stock modem firmware
+  and are not covered by this license.

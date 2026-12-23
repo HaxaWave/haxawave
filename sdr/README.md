@@ -99,9 +99,8 @@ and the TDD bands are not offered as channels.
 
 Two kinds of tuning exist. An **LTE channel** makes the modem's test mode tune
 the receiver to a channel of one of the bands (it also starts a cell search
-there). **Free tuning** sends the receiver chip the register writes that the
-firmware itself sends when it tunes (`data/ccs_tune.bin`; the band 3 and band 20
-variants) with the oscillator words of the wanted frequency (computed by the
+there). **Free tuning** sends the receiver chip a tuning script of CCS commands
+(`ccs_tune_tables.h`, compiled into `sdrd`; `ccs_tune.md` describes them: the band 3 and band 20 variants) with the oscillator words of the wanted frequency (computed by the
 firmware's own routine for the receiver chip when the image has it, by a formula
 otherwise; they are compared once, a difference is logged); above 2230 MHz the
 input-stage values of the band 1 table are patched into the script. Which one is
@@ -139,9 +138,10 @@ method does not change what you see, only the sensitivity: it differs by up to
 
 Output in `WORKDIR/sdr`: `dsp_blobs.bin` (the DSP programs: no firmware address
 in them, one file for every firmware), `wtr_luts.bin` (receiver gain and filter
-tables read from the firmware image), `ccs_tune.bin` (the tuning scripts, copied
-from `data/`), `sdrd`, `sample_server` (static aarch64) and `libqcomSupport.so`
-(the host driver). With `HOTPATCH_CAVE=0x........` (a dead-code window of that
+tables read from the firmware image), `sdrd`, `sample_server` (static aarch64)
+and `libqcomSupport.so` (the host driver). The tuning scripts for free tuning are
+not an output: they are compiled into `sdrd` (`ccs_tune_tables.h`, `ccs_tune.md`). With
+`HOTPATCH_CAVE=0x........` (a dead-code window of that
 image, `../hotpatch/README.md`) it also builds `hotpatch/custom/`, the hotpatch
 manifest of this firmware build; for the stock image see `../hotpatch`.
 

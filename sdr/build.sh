@@ -16,7 +16,6 @@
 # Output in WORKDIR/sdr:
 #   dsp_blobs.bin    DSP programs (no firmware address in them: one file for every firmware)
 #   wtr_luts.bin     receiver gain / filter tables read from the firmware image
-#   ccs_tune.bin     receiver tuning scripts (copied from data/)
 #   sdrd             phone service (static aarch64)
 #   sample_server    phone sample sender (static aarch64)
 #   libqcomSupport.so  SoapySDR driver for this host
@@ -36,7 +35,6 @@ if docker info >/dev/null 2>&1; then DOCKER=(docker); else DOCKER=(sudo docker);
 echo "[1/3] DSP programs"
 "$HEX/6.4.06.a/gnu/bin/hexagon-nm" -S "$ELF" > "$OUT/image.nm"
 python3 "$HERE/dsp/build_blobs.py" --tools "$HEX/6.4.06.a" --out "$OUT/dsp_blobs.bin"
-cp "$HERE/data/ccs_tune.bin" "$OUT/ccs_tune.bin"
 python3 "$HERE/dsp/build_luts.py" --nm "$OUT/image.nm" --elf "$ELF" --out "$OUT/wtr_luts.bin"
 if [ -n "${HOTPATCH_CAVE:-}" ]; then
   echo "[1/3] hotpatch manifest of this image (cave $HOTPATCH_CAVE)"

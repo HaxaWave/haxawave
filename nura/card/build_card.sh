@@ -40,7 +40,7 @@ while [ $# -gt 0 ]; do
 done
 REL=$(cat "$K/kernelrelease")
 if [ "$NOSDR" = 0 ]; then
-  for f in dsp_blobs.bin wtr_luts.bin ccs_tune.bin sdrd sample_server; do
+  for f in dsp_blobs.bin wtr_luts.bin sdrd sample_server; do
     [ -s "$SDR/$f" ] || { echo "$SDR/$f not found: run firmware/build.sh and sdr/build.sh (the card carries the sample stream), give --sdr DIR, or --no-sdr"; exit 1; }
   done
   SDR=$(readlink -f "$SDR")
@@ -76,7 +76,7 @@ S=$T/sdr; mkdir -p "$S"
 if [ "$NOSDR" = 0 ]; then
 # the sample stream (what sdr/install.sh puts on a phone) and the hotpatch manifest of every phone
 mkdir -p "$S/usr/lib/sdr" "$S/usr/lib/hotpatch" "$S/usr/local/bin" "$S/etc/systemd/system"
-install -m 644 "$SDR/dsp_blobs.bin" "$SDR/wtr_luts.bin" "$SDR/ccs_tune.bin" "$S/usr/lib/sdr/"
+install -m 644 "$SDR/dsp_blobs.bin" "$SDR/wtr_luts.bin" "$S/usr/lib/sdr/"
 install -m 755 "$SDR/sdrd" "$SDR/sample_server" "$S/usr/lib/sdr/"
 install -m 755 "$REPO/hotpatch/hotpatch-apply" "$S/usr/local/bin/hotpatch-apply"
 install -m 644 "$REPO/sdr/sdr-sdrd.service" "$S/etc/systemd/system/sdr-sdrd.service"

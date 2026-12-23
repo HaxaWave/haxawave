@@ -14,7 +14,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 W=$(readlink -f "${1:-${TMPDIR:-/tmp}/modem-fw-build}")
 HOST=${2:-user@172.16.42.1}
 OUT=$W/sdr
-for f in dsp_blobs.bin wtr_luts.bin ccs_tune.bin sdrd sample_server; do [ -f "$OUT/$f" ] || { echo "$OUT/$f not found: run build.sh first"; exit 1; }; done
+for f in dsp_blobs.bin wtr_luts.bin sdrd sample_server; do [ -f "$OUT/$f" ] || { echo "$OUT/$f not found: run build.sh first"; exit 1; }; done
 
 CP=$(mktemp -u /tmp/sdr-ssh-XXXXXX)
 SSHO=(-o StrictHostKeyChecking=accept-new -o ControlMaster=auto -o ControlPath="$CP" -o ControlPersist=120)
@@ -24,7 +24,7 @@ trap 'ssh "${SSHO[@]}" -O exit "$HOST" 2>/dev/null || true' EXIT
 HOTPATCH=(-C "$HERE/../hotpatch" hotpatch-apply)
 if [ -d "$OUT/hotpatch" ]; then HOTPATCH+=(-C "$OUT" hotpatch); fi
 echo "copying to $HOST (SSH password)"
-tar -C "$OUT" -cf - dsp_blobs.bin wtr_luts.bin ccs_tune.bin sdrd sample_server -C "$HERE" sdr-sdrd.service "${HOTPATCH[@]}" | ssh "${SSHO[@]}" "$HOST" \
+tar -C "$OUT" -cf - dsp_blobs.bin wtr_luts.bin sdrd sample_server -C "$HERE" sdr-sdrd.service "${HOTPATCH[@]}" | ssh "${SSHO[@]}" "$HOST" \
   'rm -rf /tmp/sdr_install && mkdir /tmp/sdr_install && tar -C /tmp/sdr_install -xf -'
 echo "installing and enabling the service (sudo password on the phone)"
 # the hotpatch first: hotpatch-apply and one directory per firmware under /usr/lib/hotpatch (the service's
@@ -33,7 +33,7 @@ ssh -t "${SSHO[@]}" "$HOST" "set -e
 sudo install -m 755 /tmp/sdr_install/hotpatch-apply /usr/local/bin/hotpatch-apply
 # shellcheck disable=SC2154,SC2086
 if [ -d /tmp/sdr_install/hotpatch ]; then sudo sh -c 'for d in /tmp/sdr_install/hotpatch/*/; do n=\$(basename \"\$d\"); rm -rf \"/usr/lib/hotpatch/\$n\" && mkdir -p /usr/lib/hotpatch && cp -a \"\$d\" \"/usr/lib/hotpatch/\$n\"; done'; fi
-sudo sh -c 'mkdir -p /usr/lib/sdr && cp /tmp/sdr_install/dsp_blobs.bin /tmp/sdr_install/wtr_luts.bin /tmp/sdr_install/ccs_tune.bin /usr/lib/sdr/ && install -m 755 /tmp/sdr_install/sdrd /tmp/sdr_install/sample_server /usr/lib/sdr/ && cp /tmp/sdr_install/sdr-sdrd.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable sdr-sdrd && systemctl restart sdr-sdrd'
+sudo sh -c 'mkdir -p /usr/lib/sdr && cp /tmp/sdr_install/dsp_blobs.bin /tmp/sdr_install/wtr_luts.bin /usr/lib/sdr/ && install -m 755 /tmp/sdr_install/sdrd /tmp/sdr_install/sample_server /usr/lib/sdr/ && cp /tmp/sdr_install/sdr-sdrd.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable sdr-sdrd && systemctl restart sdr-sdrd'
 rm -rf /tmp/sdr_install
 systemctl is-active sdr-sdrd | sed 's/^/service: /'"
 

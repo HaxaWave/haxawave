@@ -149,7 +149,7 @@ def main():
     scratch.write_text(text)
     (d / "test.cpp").write_text(TEST.replace("SDRD_SCRATCH", str(scratch)))
     exe = d / "test"
-    subprocess.run(["g++", "-std=c++11", "-O1", "-w", "-pthread", "-fno-exceptions", "-fno-rtti", str(d / "test.cpp"),
+    subprocess.run(["g++", "-std=c++11", "-O1", "-w", "-pthread", "-fno-exceptions", "-fno-rtti", "-I", str(SDRD.parent), str(d / "test.cpp"),
                     "-o", str(exe)], check=True)
     r = subprocess.run([str(exe)], capture_output=True, text=True)
     print(r.stdout, end="")

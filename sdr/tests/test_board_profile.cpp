@@ -43,7 +43,6 @@ static int scenario(const char* compat, const char* dir, const char* conf, bool 
         if (with_ccs) {
             strcpy(g_blobs[1].name, "ccs_replay");
             g_nblobs = 2;
-            g_nfam   = 3;
         }
         int   r[5];
         r[0] = path_pins_enabled();

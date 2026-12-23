@@ -733,87 +733,21 @@ static const int NFREE        = 3;
 // the receiver is tuned in 1 MHz steps; the driver shifts the remainder digitally
 static const double FREE_STEP = 1.0e6;
 static const u32    EVT_OFF = 0x2F0000, EVT_BYTES = 4096; // where the event image is built, inside the stream block
-static const char*  g_tune_path = "/usr/lib/sdr/ccs_tune.bin";
-struct TEvent {
-    u32                  count, hlen, plen, gap;
-    const unsigned char *hdr, *pay;
+// The tuning scripts of the receiver chip, compiled in: one table per band family (which one serves a frequency is the FREE
+// table above). ccs_tune.md describes them; the fields of
+// a CCS event, of its task and of a transaction are those of the modem's headers. The numbers are the chip's register data.
+#include "ccs_tune_tables.h"
+struct TuneSet {
+    const char*         fam;
+    const CcsTuneEvent* ev;
+    int                 nev;
 };
-struct TFam {
-    char   name[9];
-    int    nev;
-    TEvent ev[8];
+static const TuneSet TUNE[] = {
+    { "b3", ccs_tune_b3, (int)(sizeof ccs_tune_b3 / sizeof ccs_tune_b3[0]) },
+    { "b20", ccs_tune_b20, (int)(sizeof ccs_tune_b20 / sizeof ccs_tune_b20[0]) },
 };
-static TFam g_fam[4];
-static int  g_nfam = 0;
-static bool load_tune()
-{
-    FILE* f = fopen(g_tune_path, "rb");
-    if (!f) {
-        logf_("cannot open %s (free tuning disabled)", g_tune_path);
-        return false;
-    }
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    unsigned char* b = (unsigned char*)malloc(n);
-    if (fread(b, 1, n, f) != (size_t)n) {
-        fclose(f);
-        free(b);
-        return false;
-    }
-    fclose(f);
-    u32 nf;
-    if (n < 8 || memcmp(b, "CTUN", 4)) {
-        free(b);
-        return false;
-    }
-    memcpy(&nf, b + 4, 4);
-    if (nf > 4) {
-        free(b);
-        return false;
-    }
-    // per family {name[8], nev} then nev * {count, hlen, plen, gap}; the header and payload bytes of all events follow
-    // in the same order
-    long meta = 8, dataoff;
-    for (u32 i = 0; i < nf; i++) {
-        u32 nev;
-        memcpy(&nev, b + meta + 8, 4);
-        meta += 12 + 16 * (long)nev;
-    }
-    dataoff = meta;
-    meta    = 8;
-    for (u32 i = 0; i < nf; i++) {
-        TFam* F = &g_fam[i];
-        memcpy(F->name, b + meta, 8);
-        F->name[8] = 0;
-        u32 nev;
-        memcpy(&nev, b + meta + 8, 4);
-        meta += 12;
-        if (nev > 8) {
-            free(b);
-            return false;
-        }
-        F->nev = (int)nev;
-        for (u32 k = 0; k < nev; k++, meta += 16) {
-            TEvent* e = &F->ev[k];
-            memcpy(&e->count, b + meta, 4);
-            memcpy(&e->hlen, b + meta + 4, 4);
-            memcpy(&e->plen, b + meta + 8, 4);
-            memcpy(&e->gap, b + meta + 12, 4);
-            if (e->hlen > 64 || dataoff + e->hlen + e->plen > n) {
-                free(b);
-                return false;
-            }
-            e->hdr = b + dataoff;
-            e->pay = b + dataoff + e->hlen;
-            dataoff += e->hlen + e->plen;
-        }
-    }
-    // b stays allocated: the events point into it
-    g_nfam = (int)nf;
-    logf_("%d tuning scripts loaded", g_nfam);
-    return true;
-}
+static const int NTUNE = (int)(sizeof TUNE / sizeof TUNE[0]);
+
 static const FreeRange* pick_free(double hz, double* lo)
 {
     for (int i = 0; i < NFREE; i++) {
@@ -915,7 +849,7 @@ static bool        choose_route(double hz, u32* earfcn, double* lo, const FreeRa
             snprintf(m, sizeof m, "B%d", ROUTES[i].band);
             if (force_method(m, hz, earfcn, lo, R))
                 return true;
-        } else if (g_nfam) {
+        } else {
             const char* nm[3] = { "free-b20", "free-b3", "free-b3b1" };
             if (force_method(nm[ROUTES[i].free_idx], hz, earfcn, lo, R))
                 return true;
@@ -926,7 +860,7 @@ static bool        choose_route(double hz, u32* earfcn, double* lo, const FreeRa
         return true;
     }
     // free tuning needs the ccs_replay program: without it the frequency cannot be tuned, say so now instead of at START
-    if (g_nfam && free_ok && (*R = pick_free(hz, lo))) {
+    if (free_ok && (*R = pick_free(hz, lo))) {
         *earfcn = 0;
         return true;
     }
@@ -1036,61 +970,70 @@ static void pll_words(double lo_hz, int vco_mult, unsigned char w[5])
 // Builds the event image (event table, headers, payloads) for a family and a receive frequency. Returns the number of
 // events, 0 on error.
 static int g_patched = 0;
+// The constants of what is built here (every event of both scripts has them):
+// the event is COMMITTED with one task, the task is an RFFE_WRITE_EXT one on channel 4, every transaction is a write.
+static const u32 EVT_COMMITTED = 2, TASK_RFFE_WRITE_EXT = 6, TASK_CHANNEL = 4;
+
 static int build_replay(const FreeRange* R, double lo_hz, unsigned char* img, u32 va)
 {
-    const TFam* F = 0;
-    for (int i = 0; i < g_nfam; i++)
-        if (!strcmp(g_fam[i].name, R->fam))
-            F = &g_fam[i];
-    if (!F)
+    const CcsTuneEvent* F  = 0;
+    int                 nev = 0;
+    for (int i = 0; i < NTUNE; i++)
+        if (!strcmp(TUNE[i].fam, R->fam)) {
+            F   = TUNE[i].ev;
+            nev = TUNE[i].nev;
+        }
+    if (!F || nev > 8)
         return 0;
     memset(img, 0, EVT_BYTES);
-    int  n      = F->nev;
-    u32  off    = (16 * n + 31) & ~31u;
-    long p_frac = -1, p_int = -1;
+    u32 off = (16 * nev + 31) & ~31u;          // a table of the events first: {event address, length, delay, status}
     // chip memory (slave 2) address 0x400.. -> byte offset in the image
     static short s2map[0x400];
     for (int i = 0; i < 0x400; i++)
         s2map[i] = -1;
-    for (int i = 0; i < n; i++) {
-        const TEvent* e = &F->ev[i];
-        unsigned char hdr[64];
-        memcpy(hdr, e->hdr, e->hlen);
-        u32 eva = va + off, pva = (eva + e->hlen + 15) & ~15u, po = pva - va, two = 2, zero = 0;
-        if (po + e->plen > EVT_BYTES || e->hlen < 36)
+    for (int i = 0; i < nev; i++) {
+        const CcsTuneEvent* e = &F[i];
+        u32                 plen = 4 * e->n;
+        for (u32 k = 0; k < e->n; k++)
+            plen += e->trans[k].nd;
+        u32 eva = va + off, pva = (eva + 36 + 15) & ~15u, po = pva - va;
+        if (po + plen > EVT_BYTES)
             return 0;
-        // event type, payload pointer, status
-        memcpy(hdr + 8, &two, 4);
-        memcpy(hdr + 28, &pva, 4);
-        memcpy(hdr + 32, &zero, 4);
-        memcpy(img + off, hdr, e->hlen);
-        memcpy(img + po, e->pay, e->plen);
-        // the script carries the PLL words: 01 32 03 <frac24> 01 30 02 <int>
-        if (p_frac < 0)
-            for (u32 k = 0; k + 11 <= e->plen; k++) {
-                const unsigned char* q = e->pay + k;
-                if (q[0] == 1 && q[1] == 0x32 && q[2] == 3 && q[6] == 1 && q[7] == 0x30 && q[8] == 2) {
-                    p_frac = po + k + 3;
-                    p_int  = po + k + 9;
-                    break;
-                }
+        // the event header: id, response not required, num_tasks = 1, COMMITTED, no scratch
+        u32 h[5] = { e->event_id, ((u32)e->prio_atomic << 16) | (1u << 24), EVT_COMMITTED, 0, 0 };
+        memcpy(img + off, h, 20);
+        // the task: trigger, type and channel, the number of transactions and the priority, the payload, no status yet
+        u32 w0 = e->trig_time | ((u32)e->trig_type << 22) | (TASK_CHANNEL << 24) | (TASK_RFFE_WRITE_EXT << 28);
+        u32 w1 = e->n | (e->priority << 28);
+        memcpy(img + off + 20, &w0, 4);
+        memcpy(img + off + 24, &w1, 4);
+        memcpy(img + off + 28, &pva, 4);
+        // the payload: one control word per transaction, then the data bytes of all of them
+        u32 doff = po + 4 * e->n;
+        for (u32 k = 0; k < e->n; k++) {
+            const CcsTuneTrans* t   = &e->trans[k];
+            u32                 ctl = t->addr | ((u32)t->mode << 16) | ((u32)(t->nd - 1) << 18) | ((u32)t->slave << 20) |
+                                      ((u32)t->half_rate << 24) | ((u32)t->rd_delay << 25) | ((u32)t->type << 26);
+            memcpy(img + po + 4 * k, &ctl, 4);
+            for (u32 q = 0; q < t->nd; q++) {
+                if (t->slave == 2 && t->addr + q >= 0x400 && t->addr + q < 0x800)
+                    s2map[t->addr + q - 0x400] = (short)(doff + q);      // where a packet of the script memory goes
             }
-        // descriptors {address | control << 16}, then the data bytes
-        u32 doff = 4 * e->count;
-        for (u32 j = 0; j < e->count; j++) {
-            u32 d;
-            memcpy(&d, e->pay + 4 * j, 4);
-            u32 ctrl = d >> 16, nd = ((ctrl >> 2) & 3) + 1, a = d & 0xffff;
-            if (((ctrl >> 4) & 15) == 2 && (ctrl & 3) == 2)
-                for (u32 q = 0; q < nd; q++)
-                    if (a + q >= 0x400 && a + q < 0x800)
-                        s2map[a + q - 0x400] = (short)(po + doff + q);
-            doff += nd;
+            memcpy(img + doff, t->data, t->nd);
+            doff += t->nd;
         }
-        u32 ent[4] = { eva, 0x7f8, e->gap, 0 };
+        u32 ent[4] = { eva, 0x7f8, e->delay, 0 };
         memcpy(img + 16 * i, ent, 16);
-        off = (po + e->plen + 15) & ~15u;
+        off = (po + plen + 15) & ~15u;
     }
+    // The script carries the PLL words: 01 32 03 <frac24> 01 30 02 <int>; they are written below, for this frequency
+    int p_frac = -1, p_int = -1;
+    for (u32 k = 0; k + 11 <= EVT_BYTES; k++)
+        if (img[k] == 1 && img[k + 1] == 0x32 && img[k + 2] == 3 && img[k + 6] == 1 && img[k + 7] == 0x30 && img[k + 8] == 2) {
+            p_frac = (int)k + 3;
+            p_int  = (int)k + 9;
+            break;
+        }
     g_patched = 0;
     // block: find the register's write packet [reg_hi reg_lo n data...] in the script
     for (int k = 0; k < R->nblock; k++) {
@@ -1119,7 +1062,7 @@ static int build_replay(const FreeRange* R, double lo_hz, unsigned char* img, u3
     img[p_frac + 2] = w[2];
     img[p_int]      = w[3];
     img[p_int + 1]  = w[4];
-    return n;
+    return nev;
 }
 
 // ---------------- RF chip registers (through the test mode)
@@ -2410,7 +2353,7 @@ static void handle(int fd, char* line)
                               BANDS[i].num,
                               BANDS[i].dl_low_mhz,
                               earfcn_to_hz(&BANDS[i], (u32)BANDS[i].e_hi) / 1e6);
-        for (int i = 0; g_nfam && have_blob("ccs_replay") && free_routes_enabled() && i < NFREE; i++)
+        for (int i = 0; have_blob("ccs_replay") && free_routes_enabled() && i < NFREE; i++)
             n += snprintf(b + n, sizeof b - n, " 0:%.1f-%.1f", FREE[i].lo_mhz, FREE[i].hi_mhz);
         reply(fd, "%s", b);
     } else if (!strcmp(line, "TUNE")) {
@@ -2610,8 +2553,6 @@ int main(int argc, char** argv)
             g_moving_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--luts") && i + 1 < argc)
             g_luts_path = argv[++i];
-        else if (!strcmp(argv[i], "--tune") && i + 1 < argc)
-            g_tune_path = argv[++i];
         else if (!strcmp(argv[i], "--sample-server") && i + 1 < argc)
             g_server_path = argv[++i];
         else if (!strcmp(argv[i], "--control-port") && i + 1 < argc)
@@ -2646,7 +2587,7 @@ int main(int argc, char** argv)
             g_data_port = atoi(argv[++i]);
         else {
             fprintf(stderr,
-                    "usage: sdrd [--blobs FILE] [--moving-ms N] [--luts FILE] [--tune FILE] [--sample-server FILE] "
+                    "usage: sdrd [--blobs FILE] [--moving-ms N] [--luts FILE] [--sample-server FILE] "
                     "[--control-port N] [--sample-port N] [--queue-mb N] [--thread-state FILE] [--hotpatch-apply PATH] "
                     "[--config FILE] [--firmware stock|custom] [--idle-online SECONDS] [--boards-dir DIR] [--dt-compatible FILE]\n");
             return 2;
@@ -2674,7 +2615,13 @@ int main(int argc, char** argv)
     if (!load_blobs())
         return 1;
     load_luts();
-    load_tune();
+    {
+        char fam[64] = "";
+        int  fo       = 0;
+        for (int i = 0; i < NTUNE; i++)
+            fo += snprintf(fam + fo, sizeof fam - fo, "%s%s", i ? ", " : "", TUNE[i].fam);
+        logf_("tuning scripts compiled in: %s", fam);        // free tuning uses them (ccs_tune.md)
+    }
     int ls  = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
