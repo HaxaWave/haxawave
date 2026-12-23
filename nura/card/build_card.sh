@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-FileCopyrightText: 2026 Piotr Krysik
 # SPDX-License-Identifier: GPL-3.0-only
-# build_card.sh BASE.img KERNEL_OUT OUT.img [--sdr SDR_OUT | --no-sdr] [--lg-sim-unlock] [--ssh] [--no-fetch-fw] [--fw-cache DIR]   (no root, nothing is mounted)
+# build_card.sh BASE.img KERNEL_OUT OUT.img [--sdr SDR_OUT | --no-sdr] [--lg-sim-unlock] [--ssh] [--no-fetch-fw] [--fw-cache DIR] [--extra-tree DIR]   (no root, nothing is mounted)
 #
 # One card for every phone of this repository, from a Nura image and the kernel build of nura/kernel:
 #   boot partition   our kernel + initramfs + the device trees of every board + "stock" (the image's kernel: the way back)
@@ -24,6 +24,8 @@
 #          and a phone that holds a known firmware itself uses that one (qcom-sdr-fw-fetch on the phone). No firmware is distributed.
 #   --no-fetch-fw: do not try to fetch; images already in the cache are still put on the card.  --fw-cache DIR: the cache
 #          (default ${NURA_FW_CACHE:-~/.cache/nura/fw}).  --fw-keys "KEY KEY": which images to fetch (default: every one with a source)
+#   --extra-tree DIR: a directory of files to put on the root partition as they are (DIR/usr/local/bin/x -> /usr/local/bin/x; the
+#          modes are kept, the owner is root): the owner's own programs, which do not belong to this repository.
 #   --ssh: sshd starts at boot (the image has it off until it is switched on in the phone's settings; for working without a
 #          screen. The password of the image is public: use it on a network you trust)
 # The result is checked part by part. Nothing is written to a card here: write_sd.sh does that, with the owner's consent.
@@ -31,11 +33,11 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); NURA=$(cd "$HERE/.." && pwd)
 BASE=$(readlink -f "${1:?usage: build_card.sh BASE.img KERNEL_OUT OUT.img [--sdr SDR_OUT | --no-sdr] [--lg-sim-unlock] [--ssh]}")
 K=$(readlink -f "${2:?}"); OUT=${3:?}; shift 3
-SSH=0; UNLOCK=0; SDR=${TMPDIR:-/tmp}/modem-fw-build/sdr; NOSDR=0; FETCHFW=1; FWKEYS=""
+SSH=0; UNLOCK=0; SDR=${TMPDIR:-/tmp}/modem-fw-build/sdr; NOSDR=0; FETCHFW=1; FWKEYS=""; EXTRA=""
 export NURA_FW_CACHE=${NURA_FW_CACHE:-$HOME/.cache/nura/fw}
 while [ $# -gt 0 ]; do
   case "$1" in --ssh) SSH=1; shift ;; --lg-sim-unlock) UNLOCK=1; shift ;; --sdr) SDR=$2; shift 2 ;; --no-sdr) NOSDR=1; shift ;;
-    --no-fetch-fw) FETCHFW=0; shift ;; --fw-cache) NURA_FW_CACHE=$(readlink -m "$2"); export NURA_FW_CACHE; shift 2 ;; --fw-keys) FWKEYS=$2; shift 2 ;;
+    --no-fetch-fw) FETCHFW=0; shift ;; --fw-cache) NURA_FW_CACHE=$(readlink -m "$2"); export NURA_FW_CACHE; shift 2 ;; --fw-keys) FWKEYS=$2; shift 2 ;; --extra-tree) EXTRA=$(readlink -f "$2"); [ -d "$EXTRA" ] || { echo "$2 is not a directory"; exit 1; }; shift 2 ;;
     *) echo "unknown option $1"; exit 1 ;; esac
 done
 REL=$(cat "$K/kernelrelease")
@@ -112,6 +114,7 @@ OPS+=(--tree "$NURA/lg-leon/sim-unlock:/usr/lib/lg-sim-unlock" --file "$REPO/fir
 [ "$UNLOCK" = 0 ] || OPS+=(--link /etc/systemd/system/nura-lg-sim-unlock.service:/etc/systemd/system/multi-user.target.wants/nura-lg-sim-unlock.service)
 # what only one board needs (nura/<board>/overlay): its units say which phone they are for (ConditionFirmware)
 for o in "$NURA"/*/overlay; do [ "$o" = "$HERE/overlay" ] || [ ! -d "$o" ] || OPS+=(--tree "$o:/"); done
+[ -z "$EXTRA" ] || OPS+=(--tree "$EXTRA:/")
 python3 "$HERE/bake_rootfs.py" "$OUT" $((P2START * 512)) "${OPS[@]}"
 
 echo "== 4/4 check of the whole image"

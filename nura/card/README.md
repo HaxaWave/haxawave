@@ -19,7 +19,7 @@ bash nura/card/write_sd.sh card.img /dev/<card> <sectors>                # the o
 
 The sample stream is on the card from the first boot (below): `--sdr DIR` names the output of `sdr/build.sh` (default `${TMPDIR:-/tmp}/modem-fw-build/sdr`),
 `--no-sdr` leaves it out. `--lg-sim-unlock` takes the SIM lock of the LG Leon off at the first boot (`../lg-leon/README.md`, "The SIM lock").
-`--ssh` starts `sshd` at boot: the image has it off until the phone's settings switch it on (System, Secure Shell), and its password
+`--extra-tree DIR` puts a directory of the owner's own files on the root partition as they are (owner root, modes kept; for programs that do not belong to this repository). `--ssh` starts `sshd` at boot: the image has it off until the phone's settings switch it on (System, Secure Shell), and its password
 is public. `--no-fetch-fw` / `--fw-cache DIR` / `--fw-keys "KEY ..."` concern the modem firmware ([below](#the-modem-firmware)).
 
 Nothing here needs root: the images are made and checked with `mke2fs -d` and `debugfs`.
