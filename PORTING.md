@@ -21,7 +21,7 @@ board profile), and ends with `verdict: READY` or a list of `TODO:` lines, each 
 
 | layer | what | where it lives | same on every phone? |
 |---|---|---|---|
-| **common** | kernel patches 0001 (`/dev/mem`) and 0002 (DIAG port), `hotpatch-apply`, the worker thread (`hotpatch/entry.c`), the DSP programs (`sdr/dsp`), `sdrd`, the SoapySDR driver, Phosphor, the start scripts | this repository | **yes, bit for bit** |
+| **common** | kernel patches 0001 (`/dev/mem`) and 0002 (DIAG port), `hotpatch-apply`, the worker thread (`hotpatch/entry.c`), the DSP programs (`sdr/dsp`), `sdrd`, the SoapySDR driver, the start scripts | this repository | **yes, bit for bit** |
 | **per firmware image** | where the functions the thread needs sit in the modem image, the dead-code cave, the IAT | a manifest directory `/usr/lib/hotpatch/<name>/`, one per image, chosen automatically by looking at the firmware in memory (fingerprint) | same for every phone that runs the same image |
 | **per board** | the memory map (device tree), the RF front end wiring, the RF card / EFS data | a kernel patch (DT), a board profile `/usr/share/qcom-sdr/boards/<DT compatible>.conf`, the phone's own EFS | no - declared per board |
 

@@ -9,15 +9,15 @@
 # NOTHING is written to the chip's registers. Needs: /dev/i2c-0 (i2c-dev), /dev/gpiochip0, /dev/uinput, root.
 # Control channel: echo swipe-up > /run/mit200d.ctl (a virtual swipe up from the bottom edge), echo reset > /run/mit200d.ctl
 # (a reset of the chip; mit200d-resume.service does it after every resume from suspend: afterwards the chip answers on I2C but no
-# longer signals touches). Usage: mit200d [--debug]
-import ctypes, fcntl, os, select, signal, struct, sys, time
+# longer signals touches). The same happens when the screen is only blanked and switched on again, without a suspend, so the daemon
+# watches the state of the panel and resets the chip whenever it goes back on. Usage: mit200d [--debug]
+import ctypes, fcntl, glob, os, select, signal, struct, sys, time
 
 DEBUG = '--debug' in sys.argv
 ADDR = 0x34
 TOUCH_CTRL = '78b9000.i2c'      # blsp_i2c5 - the number of /dev/i2c-N depends on the device tree, so the bus is found by the name of its controller
 
 def find_bus():
-    import glob
     for d in sorted(glob.glob('/sys/bus/i2c/devices/i2c-*')):
         try:
             if os.path.basename(os.path.realpath(d + '/device')) == TOUCH_CTRL or \
@@ -144,8 +144,18 @@ def chip_readable():
     except OSError:
         return False
 
-def chip_reset():
-    log('mit200d: the chip does not answer - reset (GPIO12)')
+def screen_on():
+    """The state of the panel according to DRM; None when it cannot be read."""
+    for path in glob.glob('/sys/class/drm/card*-DSI-1/dpms'):
+        try:
+            with open(path) as f:
+                return f.read().strip() == 'On'
+        except OSError:
+            pass
+    return None
+
+def chip_reset(why='the chip does not answer'):
+    log(f'mit200d: {why} - reset (GPIO12)')
     gset(rst, 0); time.sleep(0.05); gset(rst, 1); time.sleep(0.4)
     ok = chip_readable()
     log('mit200d: after the reset: ' + ('OK' if ok else 'STILL NO ANSWER'))
@@ -173,6 +183,7 @@ def synth_swipe_up():
     log('mit200d: the control swipe was made')
 
 poll = select.poll(); poll.register(intr, select.POLLIN); poll.register(ctl_r, select.POLLIN)
+was_on = screen_on()
 while True:
     for fd, _ in poll.poll(1000):                # wakes on an edge of INT, on a command from the FIFO, or every second
         if fd == intr:
@@ -182,7 +193,7 @@ while True:
             try:
                 cmd = os.read(ctl_r, 256)
                 if b'swipe-up' in cmd: synth_swipe_up()
-                if b'reset' in cmd: chip_reset(); last_ok = time.time(); low_since = None
+                if b'reset' in cmd: chip_reset('asked to'); last_ok = time.time(); low_since = None
             except OSError: pass
     n = 0; got = False
     while gget(intr) == 0 and n < 64:            # INT active (low): read the packets
@@ -195,6 +206,12 @@ while True:
         except OSError as e:
             log('mit200d: read error', e); time.sleep(0.05); break
         handle(data)
+    on = screen_on()
+    if on and was_on is False:
+        time.sleep(0.5)                          # DRM says "On" before the panel has finished powering up
+        chip_reset('the screen was switched on'); last_ok = time.time(); low_since = None
+    if on is not None:
+        was_on = on
     # watchdog: the chip hangs (INT stays low without packets) or stopped answering on I2C -> reset
     now = time.time()
     if gget(intr) == 0 and not got:              # the chip holds INT low and there are no packets

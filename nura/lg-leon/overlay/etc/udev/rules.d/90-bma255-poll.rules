@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-3.0-only
+# The accelerometer of the LG Leon (bma255): poll it. With the buffered driver iio-sensor-proxy stopped following the orientation
+# (the value stayed the same while the phone was turned, although the data interrupts kept coming).
+# (Every card gets the overlays of all boards, so this applies to any phone with a bma255.)
+SUBSYSTEM=="iio", ATTR{name}=="bma255", ENV{IIO_SENSOR_PROXY_TYPE}="iio-poll-accel"

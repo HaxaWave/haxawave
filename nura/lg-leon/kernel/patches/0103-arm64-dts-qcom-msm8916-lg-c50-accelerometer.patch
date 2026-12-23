@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-2.0-only
+# Patch against the Linux kernel (msm8916-mainline), a derivative work of the kernel: GPL-2.0-only.
+# LG Leon LTE (msm8916-lg-c50): the accelerometer (Bosch BMA2x2 on I2C2, address 0x11, interrupt on GPIO115), for screen rotation.
+# Wiring from the device tree of the stock Android. l17 supplies it on board rev_a; on rev_b the stock tree names l11.
+--- a/arch/arm64/boot/dts/qcom/msm8916-lg-c50.dts
++++ b/arch/arm64/boot/dts/qcom/msm8916-lg-c50.dts
+@@ -145,6 +145,24 @@
+ 	qcom,dsi-phy-regulator-ldo-mode;
+ };
+ 
++&blsp_i2c2 {
++	status = "okay";
++
++	accelerometer@11 {
++		compatible = "bosch,bma255";
++		reg = <0x11>;
++		interrupts-extended = <&tlmm 115 IRQ_TYPE_EDGE_RISING>;
++		vdd-supply = <&pm8916_l17>;
++		vddio-supply = <&pm8916_l6>;
++		mount-matrix = "1", "0", "0", "0", "-1", "0", "0", "0", "-1";
++	};
++};
++
++&pm8916_l17 {
++	regulator-min-microvolt = <2850000>;
++	regulator-max-microvolt = <2850000>;
++};
++
+ &blsp_i2c4 {
+ 	clock-frequency = <400000>;
+ 	status = "okay";
