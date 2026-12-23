@@ -132,11 +132,14 @@ the screen comes from the phone's own modem.
   image must have a signature block in the right format, but the signature
   itself is not verified; only the hashes of the image segments are checked, and
   the build computes them. This is what made this work possible on this phone.
-- Porting to another phone needs at least its own device tree for the 96 MiB
-  modem region and adapted scripts in `pmos/`. Whether a phone accepts a custom
-  modem image has only been verified on the Wileyfox Swift; the stock image of
-  another phone has other addresses and needs its own manifest
-  (`hotpatch/README.md`).
+- **Also working: LG Leon LTE (LG-H340n, c50)** on its own factory firmware with the hotpatch
+  (no custom image); **`nura/lg-leon/README.md` is the whole path from the stock Android** (patched aboot, lk2nd,
+  the SD card with the kernel and the device tree, HaxaWave). Porting to another phone needs at least its own device tree for the
+  96 MiB modem region; the thread's window, the modem's remoteproc and the board profile are
+  derived or declared automatically. Whether a phone accepts a custom modem image has only
+  been verified on the Wileyfox Swift; the stock image of another phone has other addresses
+  and needs its own manifest (`hotpatch/README.md`). **`PORTING.md` lists everything that
+  differs between phones, how to get it, and `hotpatch-apply --probe` checks a board.**
 
 ## How it works
 
@@ -266,40 +269,68 @@ sets the delay (0: never).
 
 ## Install
 
-- **[`pmos/`](pmos/README.md)**: Nura image with a slightly patched kernel and
-  the modem diagnostic port
-- **[`firmware/`](firmware/README.md)**: builds the modem firmware (with the
-  `rf_sandbox` task) and installs it on the phone - optional for the stream,
-  which runs on the stock firmware too; the receiver tables are still read from
-  a build
-- **[`hotpatch/`](hotpatch/README.md)**: the worker thread on the modem DSP,
-  for the firmware the phone runs (the stock image or the custom build)
-- **[`sdr/`](sdr/README.md)**: `sdrd` and `sample_server` on the phone, the DSP
-  programs, and the SoapySDR driver for the PC
+**The way to run it is an SD card.** [`nura/card/`](nura/card/README.md) makes one card with Nura (the kernel, the modules, the
+sample stream, the settings of every supported phone) that starts in the **Wileyfox Swift and in the LG Leon alike**: the phone
+picks its own settings from the device tree at boot, and the first time the card runs in a phone it copies that phone's own modem
+data (EFS) to the card. Nothing is written to the phone's memory. Write the card (`nura/card/write_sd.sh`), put it in the phone, switch
+the phone on. What starts the card is **lk2nd**, a second-stage bootloader that reads the boot menu of the card. There are three ways
+to have it:
 
-You need a Wileyfox Swift with an unlockable bootloader (installing Nura
-**erases the phone's data**; the stock modem firmware stays on its partition and
-can be selected again at any time) and a Linux PC with Docker, `fastboot`,
-`python3`, `cmake`, a C++ compiler, `libsoapysdr-dev`, `curl` and a USB cable.
-The guide uses the default login of the Nura image (user `user`, password
-`147147`).
+1. **Try it without installing anything** (tested on a Wileyfox Swift with its stock fastboot, the card booted). The card in the phone,
+   the phone in fastboot mode (usually power + volume down), connected to the PC:
+
+   ```
+   bash nura/card/boot_from_ram.sh      # downloads lk2nd 23.1 (sha256 checked) and runs `fastboot boot`: it runs from RAM, nothing is flashed
+   ```
+
+   Switch the phone off and it is exactly what it was. It needs a bootloader that is unlocked and accepts `fastboot boot`; the
+   LG Leon's does not (use way 3).
+2. **Install lk2nd on the phone** (the lasting way; the steps below are lk2nd's own and were not run again as a procedure here).
+   lk2nd goes into **one partition** and nothing else of the phone is written: not `system`, `userdata`, the modem or its EFS.
+   Take a copy of that partition first (a read), so that you can undo it:
+
+   ```
+   # on the phone, from any Linux that runs on it (the card started with way 1 will do): the partition that lk2nd replaces
+   sudo dd if=/dev/disk/by-partlabel/boot of=boot_backup.img bs=1M       # and copy boot_backup.img to the PC
+   # the phone in fastboot mode, bootloader unlocked:
+   fastboot flash boot lk2nd-msm8916.img                                 # the only write: lk2nd 23.1, the file of way 1
+   # to undo:        fastboot flash boot boot_backup.img
+   ```
+
+   With the card inserted lk2nd starts the card; without it, lk2nd starts the phone's own system when that one has a boot menu
+   (a postmarketOS / Nura in the phone's memory does). An Android that boots from `boot` loses its kernel: to keep it, put lk2nd on
+   `recovery` instead and start it with the key combination of the recovery mode (that is what `nura/lg-leon` does).
+3. **LG Leon**: its `aboot` has no usable fastboot, so a patched `aboot` and lk2nd are written to the phone: `nura/lg-leon/README.md`
+   (the whole path from the stock Android; each write needs the owner's consent).
+
+A computer for this needs `docker`, `fastboot`, `python3`, `e2fsprogs`, a card reader, and for the SoapySDR driver of the PC `cmake`,
+a C++ compiler and `libsoapysdr-dev`. The login of the Nura image is user `user`, password `147147` (the same for `sudo`).
+
+- **[`nura/`](nura/README.md)**: the card: one kernel build (writable `/dev/mem`, the modem diagnostic port), one root file
+  system, the board chosen at boot
+- **[`firmware/`](firmware/README.md)**: builds the modem firmware (with the `rf_sandbox` task) and installs it on the phone -
+  for development only: the stream runs on the stock firmware, which the card uses; the receiver tables are still read from a build
+- **[`hotpatch/`](hotpatch/README.md)**: the worker thread on the modem DSP, for the firmware the phone runs (the stock image or
+  the custom build)
+- **[`sdr/`](sdr/README.md)**: `sdrd` and `sample_server` on the phone (already on the card), the DSP programs, and the SoapySDR
+  driver for the PC
 
 ```
-# 1. Nura with the slightly patched kernel (flashes the phone; follow pmos/README.md)
-# 2. modem firmware
-bash firmware/build.sh WORK
-bash firmware/install_firmware.sh WORK/out/pil
-# 3. sample service and SoapySDR driver
+# 1. the card: nura/card/README.md (build it or take an image, write it, start the phone with it: way 1, 2 or 3 above)
+# 2. the SoapySDR driver of the PC (and, for a Nura that is not made by nura/card, the stream on the phone)
 bash sdr/build.sh WORK
 bash sdr/install.sh WORK
-# 4. run any SoapySDR application, device "driver=qcom" (see sdr/README.md, "Run")
+# 3. run any SoapySDR application, device "driver=qcom" (see sdr/README.md, "Run");
+#    the phone's address on the USB network: 172.16.42.1 Wileyfox (the default), 172.16.43.1 LG Leon (host=...)
+# optional, development: the modem firmware of your own
+bash firmware/build.sh WORK && bash firmware/install_firmware.sh WORK/out/pil
 ```
 
 After a reboot the phone runs the stock modem firmware, and that is enough:
 `hotpatch-apply` (run by the service before `sdrd` starts) puts the worker
 thread on it, restarting the modem once (about 20 s). `sdrd` works with the
-firmware named in its configuration (stock by default; `sudo qcom-sdr-sdrd-fw
-custom` to change) and switches the modem to it when another one runs;
+firmware named in its configuration (stock by default; `sudo qcom-sdr-switch-fw
+use custom` to change) and switches the modem to it when another one runs;
 `bash sdr/start.sh --switch` loads the custom firmware in advance and checks the
 chain.
 
@@ -446,7 +477,7 @@ that this becomes the more common way.
 GNU General Public License, version 3 (see `LICENSE`). Every source file carries
 an SPDX identifier. Exceptions:
 
-- the patches to the Linux kernel in `pmos/kernel/patches/` are GPL-2.0-only,
+- the patches to the Linux kernel in `nura/kernel/patches/` are GPL-2.0-only,
   like the kernel itself (`LICENSES/GPL-2.0-only.txt`);
 - `firmware/patches/`: the lines the patches add are GPL-3.0-only, the code they
   modify belongs to its owners;
