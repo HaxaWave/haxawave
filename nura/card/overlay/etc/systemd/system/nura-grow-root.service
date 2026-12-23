@@ -1,0 +1,11 @@
+[Unit]
+Description=Nura: the root partition up to the end of the SD card (once)
+After=local-fs.target
+ConditionPathExists=!/var/lib/nura/root-grown
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nura-grow-root
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,41 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-3.0-only
+# nura-grow-root - the root partition of the SD card up to the end of the card, online, once (nura-grow-root.service).
+# The image is built small; this uses the rest of the card. It touches only the partition table of an SD card
+# (type "SD", never the phone's eMMC) whose last partition is the root file system, and only when there is room to gain.
+# Before it changes anything the old table is saved to /var/lib/nura/partition-table-before-grow.sfdisk.
+# Test hooks: NURA_SYS, NURA_MOUNTS, NURA_MARK, NURA_STATE.
+set -eu
+SYS=${NURA_SYS:-/sys}; MOUNTS=${NURA_MOUNTS:-/proc/mounts}
+STATE=${NURA_STATE:-/var/lib/nura}; MARK=${NURA_MARK:-$STATE/root-grown}
+[ -e "$MARK" ] && exit 0
+say() { echo "nura-grow-root: $*"; }
+done_() { mkdir -p "$(dirname "$MARK")"; : > "$MARK"; exit 0; }
+
+dev=$(awk '$2 == "/" { d = $1 } END { print d }' "$MOUNTS")
+case "$dev" in
+  /dev/mmcblk[0-9]*p[0-9]*) ;;
+  *) say "the root is $dev, not a partition of an SD/MMC card: nothing to do"; done_ ;;
+esac
+part=${dev#/dev/}; disk=${part%p[0-9]*}; num=${part##*p}
+[ "$(cat "$SYS/block/$disk/device/type" 2>/dev/null)" = SD ] || { say "$disk is not an SD card (the phone's own storage is never resized): nothing to do"; done_; }
+
+total=$(cat "$SYS/block/$disk/size"); start=$(cat "$SYS/block/$disk/$part/start"); size=$(cat "$SYS/block/$disk/$part/size")
+for p in "$SYS/block/$disk/$disk"p[0-9]*; do
+  [ "$(cat "$p/start")" -gt "$start" ] && { say "$part is not the last partition: not touching the table"; done_; }
+done
+# an MBR partition cannot end beyond 2^32 - 1 sectors
+new=$((total - start)); max=$((4294967295 - start)); [ "$new" -le "$max" ] || new=$max
+if [ $((new - size)) -lt 16384 ]; then
+  say "$part already fills the card (less than 8 MiB to gain)"
+else
+  [ "$(sfdisk -d "/dev/$disk" | sed -n 's/^label: //p')" = dos ] || { say "the partition table of $disk is not an MBR: not touching it"; done_; }
+  mkdir -p "$STATE"; sfdisk -d "/dev/$disk" > "$STATE/partition-table-before-grow.sfdisk"
+  say "$part: $size -> $new sectors (the start $start stays)"
+  echo ",+" | sfdisk --no-reread --no-tell-kernel -N "$num" "/dev/$disk" >/dev/null
+  resizepart "/dev/$disk" "$num" "$new"
+fi
+resize2fs "/dev/$part"
+say "done: $(df -h / | tail -1 | awk '{print $2 " total, " $4 " free"}')"
+done_

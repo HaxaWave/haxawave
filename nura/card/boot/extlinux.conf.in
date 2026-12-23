@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-3.0-only
+# The boot menu of the Nura card (lk2nd reads the default label; make_boot_dir.sh fills in @REL@).
+# One card boots in every phone of this repository: fdtdir picks the device tree of the board lk2nd found
+# (msm8916-lg-c50.dtb, msm8916-longcheer-l8150.dtb, ... in /haxawave; not in / where an update of the image's packages writes).
+# pmos_boot_uuid / pmos_root_uuid pin the partitions of THIS card: a phone with its own Nura in the internal
+# memory (same labels pmOS_boot / pmOS_root) must never mount that one.
+timeout 1
+default haxawave
+menu title boot prev kernel
+
+label haxawave
+	kernel /vmlinuz-@REL@
+	fdtdir /haxawave
+	initrd /initramfs-@REL@
+	append quiet splash plymouth.ignore-serial-consoles plymouth.prefer-fbcon earlycon console=ttyMSM0,115200 pmos_boot_uuid=@BOOT_UUID@ pmos_root_uuid=@ROOT_UUID@
+
+# the kernel and the initramfs of the Nura image the card was made from: the way back if the one above does not start
+# (pick it with nura/rootfs/usr/local/sbin/boot-label, or edit "default" above from a computer)
+label stock
+	kernel /vmlinuz
+	fdtdir /haxawave
+	initrd /initramfs
+	append quiet splash plymouth.ignore-serial-consoles plymouth.prefer-fbcon earlycon console=ttyMSM0,115200 pmos_boot_uuid=@BOOT_UUID@ pmos_root_uuid=@ROOT_UUID@

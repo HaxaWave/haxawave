@@ -1,0 +1,148 @@
+# One Nura card for every phone
+
+**The way to run this project is this card**: one universal card that boots in **every** supported phone (the Wileyfox Swift and
+the LG Leon), and nothing is written to the phone's own memory. lk2nd of the phone reads the boot menu of the card (`extlinux.conf`),
+the kernel, its modules and the initramfs are the same, and what differs between the phones is chosen at boot from the device tree
+(`nura-board-setup`); each phone copies its own modem data (EFS) to the card the first time (`nura-efs`).
+
+How the phone gets to the card's boot menu: **(1)** to try, lk2nd is started from the computer's RAM, nothing is installed on the
+phone (`boot_from_ram.sh`, below; tested on a Wileyfox Swift); **(2)** lasting, lk2nd is installed in one partition of the phone
+(the steps, and how to undo them, are in the [main README](../../README.md#install)); **(3)** the LG Leon: `../lg-leon/README.md`.
+
+```
+bash nura/kernel/build_kernel.sh KBUILD                                  # the kernel: nura/kernel/README.md
+bash firmware/build.sh SDRW && bash sdr/build.sh SDRW                    # the sample stream (SDRW/sdr): sdr/README.md
+bash nura/card/fetch_base.sh nura_base.img                               # the official Nura Phosh image, checked, unpacked
+bash nura/card/build_card.sh nura_base.img KBUILD/out card.img --sdr SDRW/sdr    # [--ssh]
+bash nura/card/write_sd.sh card.img /dev/<card> <sectors>                # the owner's consent; checks and reads back
+```
+
+The sample stream is on the card from the first boot (below): `--sdr DIR` names the output of `sdr/build.sh` (default `${TMPDIR:-/tmp}/modem-fw-build/sdr`),
+`--no-sdr` leaves it out. `--lg-sim-unlock` takes the SIM lock of the LG Leon off at the first boot (`../lg-leon/README.md`, "The SIM lock").
+`--ssh` starts `sshd` at boot: the image has it off until the phone's settings switch it on (System, Secure Shell), and its password
+is public.
+
+Nothing here needs root: the images are made and checked with `mke2fs -d` and `debugfs`.
+
+## Try the card in a few minutes, writing nothing to the phone
+
+A phone does not need lk2nd installed to boot this card once: its own bootloader can start lk2nd from the computer's memory, and
+lk2nd then boots the card as it always does.
+
+```
+# the card in the phone, the phone switched off; start it in fastboot mode (usually power + volume down), connect it, then:
+bash nura/card/boot_from_ram.sh        # downloads lk2nd 23.1 (sha256 checked) and runs `fastboot boot` - nothing is flashed
+```
+
+If the phone comes up in its own system, the card was not found: check that it is inserted and seated (`ls /sys/block` shows
+`mmcblk1` when it is) and try again. Switch the phone off and it is back to its own system. It works on a phone whose bootloader is unlocked and accepts
+`fastboot boot` (try: it says so when the bootloader refuses). The **LG Leon cannot be tried this way**: its `aboot` has no usable
+fastboot, and `nura/lg-leon/` writes a patched `aboot` and lk2nd to it instead.
+
+Tested: on a Wileyfox Swift with its stock (Cyanogen) fastboot, the card inserted: the bootloader accepted `fastboot boot`, lk2nd
+started and booted the card (host name `wileyfox-swift`, the first-boot services ran by themselves). With the card missing the same
+command starts the phone's own system. `tests/test_boot_from_ram.sh` tests the script's checks with a stand-in for `fastboot`.
+
+| input | what |
+|---|---|
+| `nura_base.img` | a Nura image with an interface (MBR, p1 `pmOS_boot` ext2, p2 `pmOS_root` ext4): `fetch_base.sh`, see below |
+| `KBUILD/out` | the output of `nura/kernel/build_kernel.sh` |
+| `SDRW/sdr` | the output of `sdr/build.sh`: `sdrd`, `sample_server`, `dsp_blobs.bin`, `wtr_luts.bin`, `ccs_tune.bin` |
+
+## What the card holds
+
+* **Boot partition** (`make_boot_dir.sh`, `build_boot_partition.sh`): `vmlinuz-<release>` and `initramfs-<release>`
+  (the initramfs of the image with our modules, and with the modules of every board: `make_initramfs.py`,
+  `initramfs.modules`: the image's own holds those of its phone only), the device tree of every board in `/haxawave`, and
+  the kernel and initramfs of the image as the label `stock`, the way back. The UUIDs of the partitions are those of the image and are
+  written to the kernel command line (`pmos_boot_uuid`, `pmos_root_uuid`): a phone that has its own Nura in the internal
+  memory (the same labels) never mounts that one.
+* **Root partition** (`bake_rootfs.py`): the image's, plus `/usr/lib/modules/<release>`, `nura/rootfs/` (the project's
+  scripts and services), `overlay/` (the board selection, below), `nura/<board>/overlay/` (what only one board needs: the
+  touch panel daemon of the LG Leon, whose unit runs on that phone only) and the command-line file. **No EFS and nothing private: the card is universal.**
+* **The sample stream** (`--sdr`; what `sdr/install.sh` does on a phone): `/usr/lib/sdr`, `hotpatch-apply`, `sdr-sdrd.service`
+  enabled, and the hotpatch manifest of **every** supported phone, `hotpatch/manifests/*` in `/usr/lib/hotpatch/`
+  (`hotpatch-apply` takes the one that matches the modem firmware in memory: without the manifest of a phone its stream cannot
+  start). At boot the thread is started without a modem restart, so the stream works from the first boot. The firmware stays the
+  phone's own: the card does not carry any modem firmware.
+* **The whole card is used** from the first boot: `nura-grow-root.service` grows the root partition (the last one) up to the end
+  of the card, online, once. It works only on an SD card (never on the phone's eMMC), keeps the start of the partition, and saves
+  the old table to `/var/lib/nura/partition-table-before-grow.sfdisk`.
+
+**An update of a package cannot spoil the card.** The image carries the device package of the Wileyfox, and an update of
+the kernel or of `mkinitfs` makes `boot-deploy` write the boot menu and the device tree of that phone. The card has
+`/etc/deviceinfo` (no menu, no `boot.img` generated) and keeps its device trees in `/haxawave`, where nothing else writes; an
+update writes only `vmlinuz` and `initramfs` (the label `stock`).
+
+## What the boot log says
+
+Fixed here: the user unit `pipewire-pulse.socket` (no service behind it, the image runs PulseAudio) is masked. The kernel has sleep states
+(`SUSPEND`; the Nura kernel has none, and its `sleep-inhibitor.service` failed at every boot with "no sleep states"). The board profile can name sets of desktop settings
+(`NURA_DCONF`, `/usr/share/nura/dconf/`): the LG Leon's `screen-on` keeps the screen from blanking and dimming (its greeter blanked the panel
+and the touch panel did not wake it).
+
+Left, with the reason (the phones work):
+
+* `bpf-restrict-fs`, `nsresourced`: "Failed to load BPF object": the kernel is built without BTF, systemd's filesystem restrictions are off.
+* `q6asm-dai ... not expecting rsp` (hundreds of lines when the sound is opened), `pulseaudio` "ALSA woke us up" and "hctl device": the mainline
+  audio driver of this SoC (the reason of `nura-audio`).
+* `mdp5_irq_error_handler errors: 04000000` is the underrun of the DSI interface (INTF_1), seen at a screen wake-up with "No interconnect
+  support may cause display underflows!": the display had no bus bandwidth vote (the Nura kernel has no Qualcomm interconnect driver, the
+  device tree no `interconnects`). The kernel of this card has both (nura/kernel, patch 0006).
+* `l13: voltage operation not allowed`, `qcom_scm ... download mode`, `failed to parse smd edge`, `wcnss ... sysmon`, the audio codec's
+  "MBHC btn detection disabled" (no headset button description), `bluetoothd` "default system config": not investigated further.
+* `gkr-pam` (login keyring) with every SSH login.
+
+## The modem's EFS
+
+The EFS (`modem_fs1 modem_fs2 modem_fsc modem_fsg`: copies of the partitions `modemst1`, `modemst2`, `fsc`, `fsg` of the phone's eMMC) is
+**unique to every phone** (IMEI, calibration), so the card keeps one per phone, not one per model:
+`/var/lib/nura/efs/<compatible>/<unit>/`, where `<unit>` is 12 hex digits of `sha256(CID of the internal eMMC : SoC serial number)`.
+Two phones of the same model have two units, and a phone never finds the directory of another.
+
+* **The first time the card runs in a phone it has not seen**, `nura-efs ensure` (called by `nura-board-setup` before rmtfs starts) copies the
+  four partitions to the card: read only, each read twice and the copies must agree, to a temporary directory that is renamed when it is
+  complete (files 0600, directories 0700), with an `owner` file naming the model and the unit. It refuses when the partitions are not on
+  the phone's internal eMMC (type MMC) or one of them changes while it is read.
+* **Every later boot** finds the directory and copies nothing. A directory that is incomplete, or whose `owner` file names another unit, is
+  refused, never overwritten: rmtfs does not start.
+* **`nura-efs status | list | refresh | forget UNIT`**: which phone this is and where its EFS is; every EFS on the card (this phone's
+  marked); copy the partitions again at the next boot (the old copy is kept as `<unit>.old-DATE`); delete the EFS of another unit.
+* The partitions of the phone are only ever **read**. The card with EFS on it is private: never publish an image taken from a used card.
+
+## The board is chosen at boot
+
+`nura-board.service` runs `nura-board-setup`, which reads the first `compatible` of the device tree
+(`lg,c50`, `longcheer,l8150`) and its profile `/usr/share/nura/boards/<compatible>.conf`: the host name, the modules to load
+besides the ones the device tree asks for (`NURA_MODULES`; `NURA_AUDIO_MODULES` for the sound, loaded unless the audio blacklist is on:
+`nura-audio on|off|status`), the sets of desktop settings, and the phone's own address on the USB network (`NURA_USB_IP`, written to
+`/etc/unudhcpd.conf` and the NetworkManager profile of `usb0`: the Wileyfox `172.16.42.1`, the LG Leon `172.16.43.1`; the host gets `.2`). The modem's EFS is the phone's own (calibration, IMEI) and the EFS of another phone
+makes the test mode refuse, so the script asks `nura-efs` for the directory of THIS phone and makes `/var/lib/rmtfs` a link to it; rmtfs
+works on those files (never on the eMMC partitions), and **when the EFS of this phone cannot be found or copied the script fails and
+rmtfs, which requires it, does not start**. `reboot-to-android` refuses on any
+other phone than the LG Leon.
+
+A new board: its device tree patch (`nura/<board>/kernel/patches/`), a profile in `overlay/usr/share/nura/boards/`, one in
+`rootfs/usr/share/qcom-sdr/boards/` (`PORTING.md`). Its EFS needs nothing: it is copied from the phone.
+
+## The way back
+
+* On the phone: `boot-label` shows the labels, `boot-label stock` makes the image's kernel the default.
+* A kernel that does not start: lk2nd's fastboot (Volume Down while the phone starts), `fastboot boot` of a working
+  image; or the card in a reader and `default stock` in `extlinux/extlinux.conf`.
+* The phone's own memory is not touched, so without the card the phone starts as it did.
+
+## The base image
+
+`fetch_base.sh` downloads the newest official Nura image of an interface (default: Phosh of the Wileyfox, release v26.06), checks
+its sha256 and unpacks the Android sparse image to a raw disk image. It is a complete system (Phosh, ModemManager, `rmtfs`,
+`python3`, NetworkManager) with nobody's data in it, and the same root file system serves every phone of the family: the card
+brings the kernel, the modules, the initramfs and the device trees. The login is user `user`, password `147147`.
+The root partition is 2.4 GiB in the image; the first boot grows it to the whole card (`nura-grow-root`).
+To use an image of another release or interface: `NURA_RELEASE`, `NURA_UI`, `NURA_DEVICE`.
+
+## Tests
+
+`tests/test_board_setup.sh` (the board selection on a copy of the tree: a good board, a phone without EFS, an unknown board,
+`/var/lib/rmtfs` as a real directory, the audio and desktop settings, a second run), `tests/test_efs.sh` (`nura-efs` on fake phones) and `tests/test_bake_rootfs.sh` (files, trees, links, removal, modes,
+read-back and `e2fsck` on a small image).

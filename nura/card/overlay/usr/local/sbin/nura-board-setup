@@ -1,0 +1,102 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-3.0-only
+# nura-board-setup - the settings of the phone this Nura runs on, chosen by the device tree. One card can be put into
+# either phone: the kernel, its modules and the initramfs are the same, the board is found by the first "compatible" of
+# the device tree and its profile read from /usr/share/nura/boards/<compatible>.conf (shell syntax):
+#   NURA_HOSTNAME   host name
+#   NURA_USB_IP     the phone's address on the USB network (a.b.c.1; the host gets a.b.c.2 by DHCP): every phone has its own, so
+#                   that scripts and ssh aliases tell them apart. Written to /etc/unudhcpd.conf, which the NetworkManager
+#                   dispatcher of the image reads when usb0 comes up (the initramfs has the default 172.16.42.1 until then)
+#   NURA_MODULES    modules loaded at boot besides the ones the device tree asks for
+#   NURA_AUDIO_MODULES  the same for the sound: loaded unless the audio blacklist is on (nura-audio off)
+#   NURA_DCONF      names of sets of desktop settings for this board (/usr/share/nura/dconf/<name>.conf, dconf key files):
+#                   they become the system database "nura-board", which /etc/dconf/profile/user puts under the user's own settings
+# The modem's EFS is the phone's own (calibration, IMEI): modem_fs1, modem_fs2, modem_fsc, modem_fsg - copies of its
+# partitions modemst1, modemst2, fsc, fsg. nura-efs keeps one directory per PHONE (not per model) on the card and copies the
+# partitions the first time the card runs in a phone it has not seen; rmtfs works on those files (/var/lib/rmtfs -> the
+# directory of this phone), never on the eMMC partitions. The EFS of another phone makes the modem's test mode refuse, so
+# when this phone's EFS cannot be found or copied this script fails and rmtfs (which requires it) does not start.
+set -eu
+# NURA_ROOT: a prefix for every path, for testing on a copy of the tree
+R=${NURA_ROOT:-}
+BOARDS=$R/usr/share/nura/boards
+RUN=$R/run/nura-board
+mkdir -p "$RUN"
+COMPAT=$(tr '\0' '\n' < "$R/proc/device-tree/compatible" | head -n 1)
+echo "$COMPAT" > "$RUN/compatible"
+CONF=$BOARDS/$COMPAT.conf
+if [ ! -f "$CONF" ]; then
+    echo "nura-board: no profile for the board '$COMPAT' ($CONF): the modem is not started" >&2
+    exit 1
+fi
+NURA_HOSTNAME=; NURA_USB_IP=; NURA_MODULES=; NURA_AUDIO_MODULES=; NURA_DCONF=
+# shellcheck disable=SC1090
+. "$CONF"
+
+if [ -n "$NURA_HOSTNAME" ]; then
+    [ "$(cat "$R/etc/hostname" 2>/dev/null)" = "$NURA_HOSTNAME" ] || echo "$NURA_HOSTNAME" > "$R/etc/hostname"
+    hostname "$NURA_HOSTNAME"
+fi
+
+# the address on the USB network: /etc/unudhcpd.conf is what the image's NetworkManager dispatcher (50-tethering.sh) takes the
+# address and the DHCP range from when usb0 comes up, before anyone logs in
+if [ -n "$NURA_USB_IP" ]; then
+    case "$NURA_USB_IP" in
+        *[!0-9.]*|*.*.*.*.*|"") echo "nura-board: NURA_USB_IP='$NURA_USB_IP' is not an IPv4 address: left as it is" >&2 ;;
+        *.*.*.*)
+            want="unudhcpd_host_ip=$NURA_USB_IP
+unudhcpd_client_ip=${NURA_USB_IP%.*}.2"
+            have=$(grep '^unudhcpd_' "$R/etc/unudhcpd.conf" 2>/dev/null || true)
+            if [ "$want" != "$have" ]; then
+                { echo "# Written at every boot by nura-board-setup from the board profile (NURA_USB_IP): the address of this phone on the USB network."
+                  echo "$want"; } > "$R/etc/unudhcpd.conf"
+            fi
+            # NetworkManager's profile of usb0 holds the address too (the dispatcher rewrites it only after usb0 is up with the old one)
+            K="$R/etc/NetworkManager/system-connections/USB Networking.nmconnection"
+            if [ -f "$K" ] && ! grep -qx "address1=$NURA_USB_IP/16" "$K"; then sed -i "s|^address1=.*|address1=$NURA_USB_IP/16|" "$K"; fi ;;
+    esac
+fi
+
+# modules: written at every boot, loaded now when they changed
+# a module named here is loaded whatever modprobe.d says, so the blacklist of the audio modules is honoured here
+AUDIO=$NURA_AUDIO_MODULES; [ -f "$R/etc/modprobe.d/blacklist-audio-unstable.conf" ] && AUDIO=
+want=$(for m in $NURA_MODULES $AUDIO; do echo "$m"; done)
+have=$(cat "$R/etc/modules-load.d/nura-board.conf" 2>/dev/null || true)
+if [ "$want" != "$have" ]; then
+    mkdir -p "$R/etc/modules-load.d"
+    if [ -n "$want" ]; then echo "$want" > "$R/etc/modules-load.d/nura-board.conf"; else rm -f "$R/etc/modules-load.d/nura-board.conf"; fi
+    systemctl --no-block restart systemd-modules-load.service 2>/dev/null || true
+fi
+
+# the desktop settings of this board: one system database of dconf, rebuilt when the sets changed (before the EFS: the screen
+# must behave whatever happens to the modem)
+DB=$R/etc/dconf/db/nura-board.d; SETS=$R/var/lib/nura/dconf-sets
+want=$(echo $NURA_DCONF); have=$(cat "$SETS" 2>/dev/null || true)
+if [ "$want" != "$have" ]; then
+    rm -rf "$DB" "$R/etc/dconf/db/nura-board"
+    if [ -n "$want" ]; then
+        mkdir -p "$DB"
+        for n in $NURA_DCONF; do
+            if [ -f "$R/usr/share/nura/dconf/$n.conf" ]; then cp "$R/usr/share/nura/dconf/$n.conf" "$DB/10-$n"
+            else echo "nura-board: no desktop settings set '$n' ($R/usr/share/nura/dconf/$n.conf)" >&2; fi
+        done
+        out=$(dconf update 2>&1) || echo "nura-board: dconf update failed ($out): the desktop settings of the board are not applied" >&2
+    else dconf update >/dev/null 2>&1 || true; fi
+    mkdir -p "$(dirname "$SETS")"; echo "$want" > "$SETS"
+fi
+
+# the EFS of this phone (copied from its own partitions when this phone is new to the card)
+OUT=$("${NURA_EFS_TOOL:-/usr/local/sbin/nura-efs}" ensure) || {
+    echo "nura-board: the EFS of this phone ($COMPAT) is not on the card and could not be copied: rmtfs is not started" >&2
+    exit 1
+}
+DIR=$(echo "$OUT" | tail -n 1)
+if [ -L "$R/var/lib/rmtfs" ] || [ ! -e "$R/var/lib/rmtfs" ]; then
+    mkdir -p "$R/var/lib"
+    ln -sfn "$DIR" "$R/var/lib/rmtfs"
+else
+    echo "nura-board: $R/var/lib/rmtfs is a real directory, not the link to $DIR: not touched, rmtfs is not started" >&2
+    exit 1
+fi
+echo "nura-board: $COMPAT: host name ${NURA_HOSTNAME:-unchanged}, EFS $DIR"

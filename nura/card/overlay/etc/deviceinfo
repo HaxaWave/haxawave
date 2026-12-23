@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-3.0-only
+# Read by boot-deploy after the deviceinfo of the device package of the image (which is the Wileyfox's: one DTB, its own menu).
+# The boot menu of this card (extlinux.conf: two kernels, one device tree per board in /haxawave) is made by nura/card/build_card.sh:
+# an update of a package must not write another one, nor a boot.img nobody uses.
+deviceinfo_generate_extlinux_config="false"
+deviceinfo_generate_bootimg="false"

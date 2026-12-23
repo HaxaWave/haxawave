@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-3.0-only
+# boot-label [LABEL] - which kernel the Nura card starts by default (the labels of /boot/extlinux/extlinux.conf).
+#   boot-label           the default label, the running kernel and all labels
+#   boot-label LABEL     LABEL starts from the next boot on (the file is replaced in one step; the old one is kept as .prev)
+# The way back from a kernel that does not start is on a computer: lk2nd's fastboot (Volume Down while the phone starts)
+# and `fastboot boot` of a working image, or the card in a reader and "default stock" in extlinux.conf.
+set -eu
+[ "$(id -u)" = 0 ] || exec sudo sh "$0" "$@"
+CONF=${NURA_EXTLINUX:-/boot/extlinux/extlinux.conf}
+[ -s "$CONF" ] || { echo "no $CONF"; exit 1; }
+default_label() { awk '/^default / { print $2; exit }' "$CONF"; }
+if [ -z "${1:-}" ]; then
+    echo "default: $(default_label)   running: $(cat /proc/sys/kernel/osrelease)"
+    awk -v d="$(default_label)" '$1 == "label" { l = $2 } l && $1 == "kernel" { printf "  %-12s %-44s %s\n", l, $2, (l == d ? "(default)" : ""); l = "" }' "$CONF"
+    exit 0
+fi
+LABEL=$1
+grep -q "^label $LABEL\$" "$CONF" || { echo "no label '$LABEL' in $CONF; labels: $(awk '$1 == "label" { printf "%s ", $2 }' "$CONF")"; exit 1; }
+[ "$(default_label)" != "$LABEL" ] || { echo "$LABEL is the default already"; exit 0; }
+cp -p "$CONF" "$CONF.prev"
+sed "s/^default .*/default $LABEL/" "$CONF" > "$CONF.new"
+[ "$(awk '/^default / { print $2; exit }' "$CONF.new")" = "$LABEL" ] && [ "$(grep -c '^label ' "$CONF.new")" = "$(grep -c '^label ' "$CONF")" ] \
+    || { rm -f "$CONF.new"; echo "the new file is wrong: nothing changed"; exit 1; }
+mv "$CONF.new" "$CONF"; sync
+echo "default: $LABEL (was $(awk '/^default / { print $2; exit }' "$CONF.prev")); back: boot-label $(awk '/^default / { print $2; exit }' "$CONF.prev")"

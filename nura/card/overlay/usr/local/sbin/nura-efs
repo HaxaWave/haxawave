@@ -1,0 +1,105 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Piotr Krysik
+# SPDX-License-Identifier: GPL-3.0-only
+# nura-efs - the modem's EFS of the phone this card runs in.
+#
+# The EFS (modem_fs1 modem_fs2 modem_fsc modem_fsg: copies of the partitions modemst1, modemst2, fsc, fsg of the phone's own
+# eMMC) is unique to every phone: IMEI and calibration. The card is universal, so it holds one EFS PER PHONE, not per model:
+#   /var/lib/nura/efs/<compatible>/<unit>/   <unit> = 12 hex digits of sha256(CID of the internal eMMC : SoC serial number)
+# The first time the card runs in a phone it has not seen, the EFS is copied from that phone's own partitions (READ ONLY, read
+# twice, the copies must agree). rmtfs then works on the files of the card, never on the eMMC. Another phone has another unit,
+# so it never finds, and never uses, this one.
+#
+#   nura-efs ensure          print the directory of this phone's EFS (copy it first when this phone has none yet); the
+#                            last line of the output is the path. Used by nura-board-setup before rmtfs starts
+#   nura-efs status          which phone this is, and where its EFS is
+#   nura-efs list            every EFS on the card (this phone's is marked)
+#   nura-efs refresh         copy the partitions again at the next boot (the old copy is kept next to it as <unit>.old-DATE)
+#   nura-efs forget UNIT     delete the EFS of that unit (not this phone's)
+# Test hooks: NURA_ROOT NURA_SYS NURA_PARTLABELS NURA_WAIT.
+set -eu
+R=${NURA_ROOT:-}
+SYS=${NURA_SYS:-$R/sys}
+PL=${NURA_PARTLABELS:-$R/dev/disk/by-partlabel}
+STORE=$R/var/lib/nura/efs
+PARTS="modemst1:modem_fs1 modemst2:modem_fs2 fsc:modem_fsc fsg:modem_fsg"
+die() { echo "nura-efs: $*" >&2; exit 1; }
+say() { echo "nura-efs: $*" >&2; }
+
+compat() { tr '\0' '\n' < "$R/proc/device-tree/compatible" | head -n 1; }
+psize() { if [ -b "$1" ]; then blockdev --getsize64 "$1"; else stat -c %s "$1"; fi; }
+
+# the internal eMMC: the disk of the partition modemst1 (the card has no partition labels); it must be of type MMC
+identify() {
+  COMPAT=$(compat); [ -n "$COMPAT" ] || die "no compatible in the device tree"
+  i=0; while [ ! -e "$PL/modemst1" ]; do
+    i=$((i + 1)); [ "$i" -gt "${NURA_WAIT:-30}" ] && die "no partition modemst1 ($PL): this is not a phone with its own modem storage"
+    sleep 1
+  done
+  part=$(basename "$(readlink -f "$PL/modemst1")"); DISK=${part%p[0-9]*}
+  [ "$(cat "$SYS/block/$DISK/device/type" 2>/dev/null)" = MMC ] || die "modemst1 is on $DISK, which is not the phone's internal eMMC: refusing"
+  CID=$(cat "$SYS/block/$DISK/device/cid" 2>/dev/null) || die "cannot read the CID of $DISK"
+  SOC=$(cat "$SYS/devices/soc0/serial_number" 2>/dev/null || echo -)
+  UNIT=$(printf '%s:%s' "$CID" "$SOC" | sha256sum | cut -c1-12)
+  DIR=$STORE/$COMPAT/$UNIT
+}
+complete() { for p in $PARTS; do [ -s "$1/${p#*:}" ] || return 1; done; return 0; }
+owner_ok() { [ "$(sed -n 's/^unit=//p' "$1/owner" 2>/dev/null)" = "$UNIT" ] && [ "$(sed -n 's/^compatible=//p' "$1/owner" 2>/dev/null)" = "$COMPAT" ]; }
+
+copy_efs() {
+  mkdir -p "$STORE/$COMPAT"; chmod 700 "$R/var/lib/nura" "$STORE" "$STORE/$COMPAT"
+  tmp=$STORE/$COMPAT/.new-$UNIT; rm -rf "$tmp"; mkdir -m 700 "$tmp"
+  for p in $PARTS; do
+    src=$PL/${p%%:*}; dst=$tmp/${p#*:}
+    [ -e "$src" ] || { rm -rf "$tmp"; die "no partition ${p%%:*}"; }
+    sz=$(psize "$src"); { [ "$sz" -gt 0 ] && [ "$sz" -le 16777216 ]; } || { rm -rf "$tmp"; die "${p%%:*} has a strange size ($sz)"; }
+    ok=0; for try in 1 2 3; do
+      dd if="$src" of="$dst" bs=65536 2>/dev/null; dd if="$src" of="$dst.2" bs=65536 2>/dev/null
+      if cmp -s "$dst" "$dst.2"; then ok=1; break; fi
+      sleep 1
+    done
+    rm -f "$dst.2"; [ "$ok" = 1 ] || { rm -rf "$tmp"; die "${p%%:*} changes while it is read (the modem is running?): not copied"; }
+    chmod 600 "$dst"
+  done
+  printf 'compatible=%s\nunit=%s\ncopied=%s\nfrom=%s\n' "$COMPAT" "$UNIT" "$(date '+%F %T')" "$DISK" > "$tmp/owner"; chmod 600 "$tmp/owner"
+  mv "$tmp" "$DIR"
+  say "$COMPAT: the EFS of this phone (unit $UNIT) was copied from its own partitions to $DIR"
+}
+
+cmd=${1:-status}
+case "$cmd" in
+  ensure)
+    identify
+    if [ -e "$DIR" ]; then
+      complete "$DIR" || die "$DIR is incomplete: remove it (nura-efs forget $UNIT) to copy again"
+      owner_ok "$DIR" || die "$DIR does not belong to this phone (its owner file says otherwise): refusing"
+    else
+      copy_efs
+    fi
+    echo "$DIR" ;;
+  status)
+    identify
+    echo "model:  $COMPAT"; echo "unit:   $UNIT (CID of $DISK + SoC serial)"; echo "EFS:    $DIR"
+    if [ -e "$DIR" ] && complete "$DIR" && owner_ok "$DIR"; then echo "state:  on the card, copied $(sed -n 's/^copied=//p' "$DIR/owner")"; else echo "state:  not on the card yet (the next boot copies it)"; fi ;;
+  list)
+    UNIT=$( (identify >/dev/null 2>&1 && echo "$UNIT") || true )
+    found=0
+    for o in "$STORE"/*/*/owner; do
+      [ -f "$o" ] || continue; found=1; d=$(dirname "$o")
+      mark=; [ "$(basename "$d")" = "$UNIT" ] && [ -n "$UNIT" ] && mark="  <- this phone"
+      echo "$(sed -n 's/^compatible=//p' "$o")  $(basename "$d")  copied $(sed -n 's/^copied=//p' "$o")$mark"
+    done
+    [ "$found" = 1 ] || echo "no EFS on the card yet" ;;
+  refresh)
+    identify; [ -e "$DIR" ] || die "no EFS of this phone on the card yet"
+    mv "$DIR" "$DIR.old-$(date +%Y%m%d%H%M%S)"
+    say "the old copy is kept as $DIR.old-*; the partitions are copied again at the next boot" ;;
+  forget)
+    u=${2:?usage: nura-efs forget UNIT}
+    case "$u" in *[!0-9a-f]*|"") die "UNIT is 12 hex digits (nura-efs list)" ;; esac
+    UNIT=$( (identify >/dev/null 2>&1 && echo "$UNIT") || true )
+    [ "$u" != "$UNIT" ] || die "this is the phone you are running in: refusing (nura-efs refresh keeps a copy)"
+    n=0; for d in "$STORE"/*/"$u" "$STORE"/*/"$u".old-*; do [ -d "$d" ] && { rm -rf "$d"; n=$((n + 1)); }; done
+    [ "$n" -gt 0 ] || die "no EFS with the unit $u"; say "removed $n" ;;
+  *) echo "usage: nura-efs ensure|status|list|refresh|forget UNIT"; exit 1 ;;
+esac

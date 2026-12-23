@@ -1,0 +1,14 @@
+[Unit]
+Description=Nura: the settings of the board this card runs on
+DefaultDependencies=no
+After=local-fs.target
+Before=rmtfs.service NetworkManager.service sysinit.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nura-board-setup
+
+[Install]
+WantedBy=sysinit.target
