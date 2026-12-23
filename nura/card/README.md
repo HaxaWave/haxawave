@@ -168,12 +168,30 @@ A new board: its device tree patch (`nura/<board>/kernel/patches/`), and its pro
 
 ## The base image
 
-`fetch_base.sh` downloads the newest official Nura image of an interface (default: Phosh of the Wileyfox, release v26.06), checks
-its sha256 and unpacks the Android sparse image to a raw disk image. It is a complete system (Phosh, ModemManager, `rmtfs`,
-`python3`, NetworkManager) with nobody's data in it, and the same root file system serves every phone of the family: the card
-brings the kernel, the modules, the initramfs and the device trees. The login is user `user`, password `147147`.
-The root partition is 2.4 GiB in the image; the first boot grows it to the whole card (`nura-grow-root`).
-To use an image of another release or interface: `NURA_RELEASE`, `NURA_UI`, `NURA_DEVICE`.
+The card is made from a Nura image that holds a complete system (Phosh, ModemManager, `rmtfs`, `python3`, NetworkManager) with
+nobody's data in it; the same root file system serves every phone of the family, the card brings the kernel, the modules, the
+initramfs and the device trees. The login is user `user`, password `147147`. The root partition is 2.4 GiB in the image; the first
+boot grows it to the whole card (`nura-grow-root`). Two ways to get the image:
+
+* **`make_base.sh OUT.img` (the one to use)**: builds it from Nura's **generic port of the msm8916 family** (`device-qcom-msm8916`
+  of the release, v26.12 by default), with `pmbootstrap`. The generic port is one device package for every phone of the family, and
+  its kernel package carries the 56 device trees of them. Nothing is compiled: the packages are prebuilt, but their install scripts
+  (busybox links, the schemas of glib, the font cache) run on the target, so `pmbootstrap` needs aarch64 code to run in a chroot:
+  `qemu-user` registered in `binfmt_misc` (`apt install qemu-user-static binfmt-support`, or
+  `docker run --privileged --rm tonistiigi/binfmt --install arm64`), and `sudo` without a password. The first run downloads
+  ~1.5 GB and takes ~10 minutes. It adds `soc-qcom-msm8916-rproc` (the modem's `rmtfs` and `q6voiced`), which the generic device
+  package does not install and the device package of a single phone does. `pmbootstrap`'s own image step needs the partitions of a
+  loop device, which a container does not give; `make_base_image.sh` makes the two-partition image from the tree instead
+  (`mke2fs -d`, an MBR written by a script, nothing mounted). `pmbootstrap` 3.13.0 does not read the package index of Alpine 3.25
+  (a long `provides` line is split in two); `patches/pmbootstrap-3.13.0-provides.patch` joins them.
+* `fetch_base.sh` downloads the newest official image of one phone (default: Phosh of the Wileyfox, release v26.06), checks its
+  sha256 and unpacks the Android sparse image. Nura builds the images of single phones less and less (v26.12 has none for the
+  Wileyfox), so this works only while the old release is on the server.
+
+To have the device trees of the whole family on the card: `DTBS=all bash nura/kernel/build_kernel.sh WORK` (default: the two
+boards of this repository). A phone that has no profile in `nura/rootfs/usr/share/qcom-sdr/boards/` boots the card, but
+`nura-board` refuses to start the modem there (nothing is written to that phone): the sample stream needs its profile, its
+hotpatch manifest and the 96 MiB `mpss` reservation (`PORTING.md`).
 
 ## Tests
 
@@ -181,5 +199,5 @@ To use an image of another release or interface: `NURA_RELEASE`, `NURA_UI`, `NUR
 `/var/lib/rmtfs` as a real directory, the audio and desktop settings, a second run), `tests/test_efs.sh` (`nura-efs` on fake phones), `tests/test_fetch_firmware.sh` (`fetch_firmware.py` against a local server with
 range requests: the image is taken and checked, the ZIP is not downloaded whole, a wrong hash writes nothing), `tests/test_fetch_captcha.sh` (the link of an lgrom-like page in a headless Chrome: invisible captcha,
 a captcha a person solves, nobody solves it; skipped without Chrome), `tests/test_fw_fetch.sh`
-(`qcom-sdr-fw-fetch` on a copy of the tree) and `tests/test_bake_rootfs.sh` (files, trees, links, removal, modes,
+(`qcom-sdr-fw-fetch` on a copy of the tree) and `tests/test_make_base_image.sh` (the base image made from a tree: MBR, labels, UUIDs, fstab), `tests/test_bake_rootfs.sh` (files, trees, links, removal, modes,
 read-back and `e2fsck` on a small image).

@@ -1,0 +1,14 @@
+diff --git a/pmb/core/apk_package.py b/pmb/core/apk_package.py
+index 30006c7..4428764 100644
+--- a/pmb/core/apk_package.py
++++ b/pmb/core/apk_package.py
+@@ -61,6 +61,9 @@ class ApkPackage:
+             if not key:
+                 continue
+             if key in ret:
++                if key == "provides":  # Alpine 3.25 splits a long "p:" line into several
++                    ret[key] += " " + line[2:]
++                    continue
+                 raise RuntimeError(f"Key {key} specified twice in block: {ret}")
+             if key in required_apkindex_keys:
+                 required_found += 1
