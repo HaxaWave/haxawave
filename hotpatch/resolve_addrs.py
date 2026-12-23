@@ -35,8 +35,9 @@ Usage:
   --set NAME=0xVA   a manual address, no resolution and no verification for it: the value must come
                     from a trustworthy source (the cave: the dead-code analysis; a function that does
                     not resolve by signature: Ghidra). NAME is a symbol name, or slotN for IAT slot N.
-                    Names this script knows: ftm_common_get_aclr (the cave), region_pa (the DT region's
-                    physical base; default 0x94000000).
+                    Names this script knows: ftm_common_get_aclr (the cave). The thread's window is NOT a manifest
+                    item: hotpatch-apply derives it from the device tree (the last 8 MiB of the mpss reservation),
+                    so one manifest serves every board that runs this firmware.
 
 A symbol whose own bytes carry no signal (a data object, a 4-byte jump stub) is found
 through the instructions of a function that uses it (`anchors`): the instruction of the reference build that holds the
@@ -91,14 +92,16 @@ IAT = [
 MAP_PA_WORD = 0x08600F7C  # AP writes the DT region's physical base here; entry.c reads it (right after slot 9)
 assert IAT_BASE + 4 * len(IAT) == MAP_PA_WORD, "the IAT must end exactly at the region-PA mailbox"
 # One qurt_mapping_create call, identity (VA == PA == region_pa), covering both the ctrl block and
-# the DMA ring. Tested live (2026-11-28): a SECOND qurt_mapping_create call always fails (rc 2),
+# the DMA ring. Tested live: a SECOND qurt_mapping_create call always fails (rc 2),
 # regardless of VA scheme (identity or not) - this firmware has exactly one spare mapping slot. So
 # entry.c must map everything sdrd needs in its own single startup call; sdrd places the ring inside
 # that mapping (RING_OFF) instead of mapping it itself. 4 MiB is a valid Hexagon V5 TLB page size
 # and leaves headroom in the 8 MiB DT region for both chunks plus margin.
 MAP_BYTES  = 0x400000      # the single qurt_mapping_create call's size (identity, va = pa = region_pa)
 RING_OFF   = 0x100000      # byte offset of the DMA ring within the mapped region (ctrl is at +0x20)
-DEFAULT_REGION_PA = 0x94000000  # the mpss tail after enlarging the reservation to 96 MiB (pmos); --set region_pa overrides
+WINDOW_BYTES = 0x800000   # the window the AP reserves for the thread: the LAST 8 MiB of the mpss reservation (hotpatch-apply
+                          # derives its address from the device tree: mpss base + size - WINDOW_BYTES). It is board specific
+                          # (Wileyfox Swift 0x94000000, LG-H340n 0x8c000000), so it is NOT in the manifest.
 
 # The cave: dead code that holds the thread's entry at cave+0 and the program window (the scratch CALL_FN may run)
 # at cave+SCRATCH_OFF. Not resolved (there is no signature for "unused"): given with --set ftm_common_get_aclr=0xVA
@@ -465,6 +468,9 @@ def main():
         if not sep or not name or not re.fullmatch(r"0x[0-9a-fA-F]+", val.strip()):
             sys.exit("--set expects NAME=0xVA, got %r" % s)
         manual[name.strip()] = int(val.strip(), 16)
+    if "region_pa" in manual:
+        sys.exit("--set region_pa is gone: the thread's window is board specific and hotpatch-apply derives it from the "
+                 "device tree (the last 8 MiB of the mpss reservation), so a manifest no longer carries it")
     slot_alias = {}
     for name, va in manual.items():
         m = re.fullmatch(r"slot([0-9]+)", name)
@@ -601,8 +607,9 @@ def main():
             # regardless of VA scheme), so the single mapping must be big enough for both the ctrl
             # block (at +0x20) and the DMA ring (at +ring_off); sdrd places the ring there directly,
             # no runtime mapping call of its own.
-            "region_pa": "%#010x" % manual.get("region_pa", DEFAULT_REGION_PA),  # physical base of the DT reservation
-            "map_va": "%#010x" % manual.get("region_pa", DEFAULT_REGION_PA),     # identity: the DSP VA == region_pa
+            # no region_pa / map_va: board specific, derived from the device tree by hotpatch-apply and handed to the
+            # thread through the IMEM mailbox (entry.c maps it at VA == PA)
+            "window_bytes": "%#x" % WINDOW_BYTES,  # the window's size (the last 8 MiB of the mpss reservation)
             "map_bytes": "%#x" % MAP_BYTES,       # size of the single qurt_mapping_create call
             "map_pa_word": "%#010x" % MAP_PA_WORD,  # IMEM mailbox: AP writes region_pa here for the thread
             "ring_off": "%#x" % RING_OFF,         # DMA ring offset within the mapped region

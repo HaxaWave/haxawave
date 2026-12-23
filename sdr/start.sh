@@ -34,7 +34,7 @@ if [ "$SWITCH" = 1 ]; then
   ssh -t -o StrictHostKeyChecking=accept-new "user@$HOST" '
     set -e
     sudo systemctl mask --runtime --now ModemManager          # before the custom firmware starts: it does not tolerate ModemManager
-    if sudo qcom-sdr-switch-fw status | grep -q "firmware files: stock"; then
+    if [ "$(sudo qcom-sdr-switch-fw running)" = stock ]; then
       sudo qcom-sdr-switch-fw custom
       sudo systemctl restart sdr-sdrd
     else

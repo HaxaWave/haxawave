@@ -11,6 +11,7 @@ Usage (as root on the phone):
   hotpatch-apply [--dir DIR] [--via-sandbox] [--keep-service]   apply and verify; no-op if the thread runs
   hotpatch-apply --check                                        just check; exit 0 if running, 1 if not
   hotpatch-apply --dry-run                                      say what would be done; write nothing
+  hotpatch-apply --probe                                        read-only report on THIS board (porting check, PORTING.md)
 
   --keep-service   do not stop sdr-sdrd for the modem restart (for the service's own ExecStartPre)
   --no-restart     do not restart the modem before deploying (only for a caller that has just restarted it itself:
@@ -25,7 +26,7 @@ its own modules is used. Next to this script works too (flat layout, one firmwar
 Nothing is written to flash: a modem restart without hotpatch-apply restores the original image, and
 hotpatch-apply restarts the modem before the FTM launch anyway (the handler body it replaces must not
 have been executed in the current boot: stale I-cache). The thread's memory (control block, DMA ring)
-is a region the kernel does not use: reserved in the device tree (pmos), published to the DSP through
+is a region the kernel does not use: reserved in the device tree (nura), published to the DSP through
 an IMEM mailbox; the thread maps it itself (entry.c).
 
 Two launchers, one thread (hotpatch/entry.c):
@@ -41,7 +42,21 @@ import argparse, glob, json, os, resource, struct, subprocess, sys, time
 
 ENTER_TEST_MODE = bytes.fromhex("290300")
 FTM_CMD_165     = bytes.fromhex("4b0b1400a5000000")
-MODEM_STATE     = "/sys/class/remoteproc/remoteproc0/state"
+def _modem_rproc():
+    """The modem's remoteproc: the MSM8916 modem subsystem (qcom-q6v5-mss, 4080000.remoteproc). Its index changes
+    between boots (on the LG it was remoteproc1 with the WCNSS one as remoteproc0: a restart of "the modem" then
+    restarted the Wi-Fi processor instead)."""
+    for p in sorted(glob.glob("/sys/class/remoteproc/remoteproc*")):
+        try:
+            with open(p + "/name") as f:
+                if f.read().strip() == "4080000.remoteproc":
+                    return p
+        except OSError:
+            pass
+    return "/sys/class/remoteproc/remoteproc0"
+
+
+MODEM_STATE     = _modem_rproc() + "/state"
 QCDM_DEV        = "/dev/wwan0qcdm0"   # the modem recreates this on boot; its ctime tells restarts apart
 INSTALL_ROOT    = "/usr/lib/hotpatch"  # one sub-directory per firmware, each with ftm_thread.json
 
@@ -104,11 +119,77 @@ def read_mem(pa, n):
     return data if len(data) == n else None
 
 
+DT_RESERVED = "/sys/firmware/devicetree/base/reserved-memory"
+WINDOW_BYTES   = 0x800000   # the thread's window: the LAST 8 MiB of the mpss reservation
+MIN_MPSS_BYTES = 0x6000000  # 96 MiB = 88 MiB (the largest firmware image, a custom build) + the window
+
+
+class WindowError(Exception):
+    """The device tree does not give the thread a usable window."""
+
+
+def mpss_region():
+    """(base, size, node name) of the modem's reservation in the device tree."""
+    for p in sorted(glob.glob(DT_RESERVED + "/mpss@*")):
+        try:
+            with open(p + "/reg", "rb") as f:
+                b, s = struct.unpack(">QQ", f.read(16))  # #address-cells = #size-cells = 2
+        except (OSError, struct.error):
+            continue
+        return b, s, os.path.basename(p)
+    raise WindowError("no mpss@... node in the device tree's reserved-memory")
+
+
 def modem_base_pa():
-    for p in glob.glob("/sys/firmware/devicetree/base/reserved-memory/mpss@*"):
-        with open(p + "/reg", "rb") as f:
-            return struct.unpack(">Q", f.read(8))[0]
-    sys.exit("no mpss reserved-memory in device tree")
+    try:
+        return mpss_region()[0]
+    except WindowError as e:
+        sys.exit(str(e))
+
+
+def dt_window():
+    """Physical base of the thread's window, derived from the device tree: the last 8 MiB of the mpss reservation.
+    The window is where the thread keeps its stack, control block and the DMA ring, and it is BOARD specific: the
+    reservation sits at a different address on every board (Wileyfox Swift: mpss@8e800000 -> 0x94000000; LG-H340n:
+    mpss@86800000 -> 0x8c000000). It used to be a constant in the manifest, and a Wileyfox constant used on the LG
+    pointed into ordinary RAM. Nothing here is a guess: the reservation is `no-map`, so Linux never touches it, and
+    the firmware images (74 - 88 MiB) end below its last 8 MiB (nura/*/kernel/patches/0004, 0005: 96 MiB)."""
+    base, size, name = mpss_region()
+    if size < MIN_MPSS_BYTES:
+        raise WindowError("%s is %d MiB; the thread's window is the last 8 MiB of a reservation of at least %d MiB (the "
+                          "firmware image takes up to 88 MiB): enlarge it in the device tree (nura/*/kernel/patches/0004, "
+                          "0005 do that for the Wileyfox and the LG)" % (name, size >> 20, MIN_MPSS_BYTES >> 20))
+    return base + size - WINDOW_BYTES
+
+
+def reserved_node(region_pa, size):
+    """Name of the no-map reserved-memory node that holds [region_pa, region_pa + size), or None."""
+    for node in sorted(glob.glob(DT_RESERVED + "/*")):
+        try:
+            with open(node + "/reg", "rb") as f:
+                reg = f.read()
+        except OSError:
+            continue
+        if not os.path.exists(node + "/no-map"):
+            continue
+        for i in range(0, len(reg) - 15, 16):  # #address-cells = #size-cells = 2
+            b, s = struct.unpack(">QQ", reg[i:i + 16])
+            if b <= region_pa and region_pa + size <= b + s:
+                return os.path.basename(node)
+    return None
+
+
+def check_region_reserved(region_pa, size):
+    """Refuse a window that Linux may use. The thread's stack, control block and the DMA ring (written by the DSP and
+    by the modem's DMA engine, which has no MMU in front of it) live at region_pa..region_pa+size; if that range is
+    ordinary RAM the kernel hands the same pages to the page cache and to processes, and they are overwritten
+    (random SIGILL/SEGV, corrupted libraries in memory, hangs). It must lie inside a no-map reserved-memory node.
+    dt_window() always gives such a window; this is the second, independent look, for what is actually used."""
+    node = reserved_node(region_pa, size)
+    if node:
+        return node
+    sys.exit("the thread's window %#x..%#x is not inside a no-map reserved-memory node of the device tree: Linux uses "
+             "that memory, and the thread / the DMA ring would overwrite it." % (region_pa, region_pa + size))
 
 
 def phys(va, base):
@@ -157,8 +238,7 @@ def modem_generation():
 def set_state(word, timeout):
     """Write 'stop' or 'start' to the remoteproc's state file under a timeout. The kernel's stop or
     start can block FOREVER when its remoteproc control is wedged - a kernel oops in the crash
-    recovery leaves the remoteproc's lock held ("Internal error: Oops" with rproc_ in its trace,
-    2026-11-30) - and a caller hanging on it is worse than one that gives up with a reason."""
+    recovery leaves the remoteproc's lock held ("Internal error: Oops" with rproc_ in its trace) - and a caller hanging on it is worse than one that gives up with a reason."""
     r = subprocess.run(["timeout", str(timeout), "sh", "-c", "echo %s > %s" % (word, MODEM_STATE)],
                        capture_output=True)
     return r.returncode == 0
@@ -254,6 +334,18 @@ def load_manifest(d):
         m["resolved"], m["built"], m["thread"]
     except (OSError, ValueError, KeyError) as e:
         sys.exit("%s: not a manifest written by resolve_addrs.py and build.py (%s)" % (d, e))
+    th = m["thread"]
+    try:
+        region = dt_window()
+    except WindowError as e:
+        sys.exit(str(e))
+    if "map_va" in th and int(th["map_va"], 16) != region:
+        # a manifest from before the window was derived: its thread has the VA built in. Only a problem for the manifest
+        # that is SELECTED (main() refuses it): the other firmwares' manifests are loaded too, and must not stop us.
+        th["window_error"] = ("%s: this manifest's thread was built for a window at %s, this board's device tree gives "
+                              "%#x: rebuild it (hotpatch/build.py --manifest %s/ftm_thread.json ...): the thread no longer "
+                              "has the address built in" % (d, th["map_va"], region, d))
+    th["region_pa"] = th["map_va"] = "%#010x" % region  # identity: the DSP VA == the physical base
     return m
 
 
@@ -583,12 +675,115 @@ def verify(d, m, base):
 
 # ---- main -------------------------------------------------------------------
 
+BOARD_PROFILES = "/usr/share/qcom-sdr/boards"  # one KEY=value file per board, named by the DT compatible (sdrd reads it)
+
+
+def probe():
+    """--probe: a read-only report on this board. What the tools derive by themselves (the modem's remoteproc, the
+    thread's window), what a firmware manifest has to provide, what a board profile holds, and what is still missing,
+    with the way to get it. Writes nothing. Exit 0 = nothing missing."""
+    todo = []
+
+    def line(k, v):
+        print("  %-24s %s" % (k, v))
+
+    def text(path):
+        try:
+            with open(path, "rb") as f:
+                return f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:
+            return None
+
+    print("hotpatch-apply --probe (read only; see PORTING.md)")
+    compat = text("/proc/device-tree/compatible") or ""
+    line("board", text("/proc/device-tree/model") or "unknown")
+    line("DT compatible", compat or "unknown")
+
+    rp = os.path.dirname(MODEM_STATE)
+    if text(rp + "/name") == "4080000.remoteproc":
+        line("modem remoteproc", "%s (found by name) state=%s firmware=%s" % (rp, text(rp + "/state"), text(rp + "/firmware")))
+    else:
+        line("modem remoteproc", "NOT FOUND (no 4080000.remoteproc: another SoC?)")
+        todo.append("no 4080000.remoteproc: these tools are for the MSM8916 modem subsystem")
+
+    base = None
+    try:
+        base, size, name = mpss_region()
+        line("mpss reservation", "%s: %#x, %d MiB" % (name, base, size >> 20))
+        region = dt_window()
+        node = reserved_node(region, WINDOW_BYTES)
+        line("thread window", "%#x..%#x (derived: mpss base + size - 8 MiB), %s"
+             % (region, region + WINDOW_BYTES, ("inside no-map node " + node) if node else "NOT RESERVED"))
+        if not node:
+            todo.append("the window is not in a no-map reserved-memory node of the device tree")
+    except WindowError as e:
+        line("thread window", "NONE: %s" % e)
+        todo.append("the device tree gives the thread no window: %s" % e)
+
+    try:
+        os.close(os.open("/dev/mem", os.O_RDONLY | os.O_SYNC))
+        line("/dev/mem", "readable")
+    except OSError as e:
+        line("/dev/mem", "NOT readable (%s): run as root, kernel with permissive devmem (nura/kernel/patches/0002)" % e)
+        todo.append("/dev/mem is not readable")
+    line("DIAG port", ("present: " + QCDM_DEV) if os.path.exists(QCDM_DEV) else
+         "MISSING %s (nura/kernel/patches/0003, the modem must be running)" % QCDM_DEV)
+    if not os.path.exists(QCDM_DEV):
+        todo.append("no %s (kernel patch 0003 / modem not running)" % QCDM_DEV)
+
+    # firmware manifests: one per firmware image (the cave and the function addresses are firmware specific)
+    matched = None
+    dirs = manifest_dirs(None)
+    for d in dirs:
+        try:
+            m = json.loads(open(os.path.join(d, "ftm_thread.json")).read())
+            fp = m["fingerprint"]
+            baked = m["thread"].get("map_va")
+        except (OSError, ValueError, KeyError):
+            continue
+        st = None
+        if base is not None:
+            st = region_state(m, d, base, "cave")
+        note = " [built with a window address inside: rebuild]" if baked else ""
+        line("firmware manifest", "%s fingerprint %s%s%s" % (os.path.basename(d), fp, note,
+             {"original": "  <- the firmware in memory (unpatched)", "patched": "  <- the firmware in memory (launcher in place)"}.get(st, "")))
+        if st:
+            matched = d
+    if not dirs:
+        line("firmware manifest", "NONE installed in %s/<name>/" % INSTALL_ROOT)
+    if matched is None:
+        todo.append("no manifest matches the firmware in memory: hotpatch/build-manifest.sh --split <its PIL dir> --ref <elf "
+                    "with symbols> --set ftm_common_get_aclr=<cave> (cave: hotpatch/cave/verify_cave.py), install it under "
+                    "%s/<name>/" % INSTALL_ROOT)
+
+    # board profile (sdrd): what cannot be derived (RF front end wiring, tuning scripts), declared in one file per board
+    prof = None
+    for c in [c for c in compat.split() if c]:
+        if os.path.exists(os.path.join(BOARD_PROFILES, c + ".conf")):
+            prof = c
+            break
+    if prof:
+        line("board profile", "%s/%s.conf" % (BOARD_PROFILES, prof))
+    else:
+        line("board profile", "none for this board: sdrd uses the SAFE defaults (no GPIO, no free tuning)")
+        todo.append("no board profile %s/<compatible>.conf: optional (safe defaults), see PORTING.md for what a profile holds"
+                    % BOARD_PROFILES)
+    line("audio blacklist", "present" if os.path.exists("/etc/modprobe.d/blacklist-audio-unstable.conf") else
+         "absent (a modem restart can oops in the audio/SMD teardown: enable nura/rootfs/etc/modprobe.d/blacklist-audio-unstable.conf)")
+
+    print("verdict: %s" % ("READY" if not todo else "NOT READY"))
+    for t in todo:
+        print("  TODO: %s" % t)
+    return 0 if not todo else 1
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=None, help="data directory (ftm_thread.json + .bin); default: the one "
                     "matching the firmware in memory")
     ap.add_argument("--check", action="store_true", help="only check; exit 0 if running")
     ap.add_argument("--dry-run", action="store_true", help="say what would be done; write nothing")
+    ap.add_argument("--probe", action="store_true", help="read-only report on this board: what is derived, what is missing")
     ap.add_argument("--keep-service", action="store_true",
                     help="do not stop sdr-sdrd for the modem restart (used by the service's ExecStartPre)")
     ap.add_argument("--via-sandbox", action="store_true",
@@ -598,6 +793,8 @@ def main():
                     help="do not restart the modem first (only right after the caller restarted it: the handler body "
                          "must not have been executed in this boot)")
     a = ap.parse_args()
+    if a.probe:
+        sys.exit(probe())
 
     try:
         os.close(os.open("/dev/mem", os.O_RDONLY | os.O_SYNC))
@@ -607,6 +804,8 @@ def main():
     d, m, state = select_manifest(a.dir, base)
     d = os.path.realpath(d)
     th = m["thread"]
+    if "window_error" in th:
+        sys.exit(th["window_error"])
     print("hotpatch-apply: manifest %s (profile %s, firmware %s): %s"
           % (d, os.path.basename(d), m["fingerprint"],
              {"original": "firmware unpatched", "patched": "FTM launcher in place",
@@ -614,6 +813,9 @@ def main():
     if state is None and a.dir:
         sys.exit("the firmware in memory does not look like the manifest in %s: build a manifest for the "
                  "running firmware" % d)
+    node = check_region_reserved(int(th["region_pa"], 16), int(th["map_bytes"], 16))
+    print("hotpatch-apply: window %s..%#x is inside the reserved-memory node %s"
+          % (th["region_pa"], int(th["region_pa"], 16) + int(th["map_bytes"], 16), node))
     alive = is_alive(d, m)
     if a.check:
         print("running" if alive else "not running")

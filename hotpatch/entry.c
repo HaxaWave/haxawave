@@ -14,12 +14,12 @@
  * qurt_mapping_create call, and keeps everything of its own there:
  *   - the AP writes the region's physical base into an IMEM mailbox (MAP_PA_WORD),
  *     which the DSP can read;
- *   - the thread calls qurt_mapping_create(MAP_VA, region_pa, MAP_BYTES,
+ *   - the thread calls qurt_mapping_create(region_pa, region_pa, MAP_BYTES,
  *     uncached-shared, rwx) through IAT slot IAT_QURT_MAPPING_CREATE, giving itself
- *     a writable mapping of the region at MAP_VA;
- *   - the discovery header, the ctrl block and the alive counter live at MAP_VA; the
+ *     a writable mapping of the region at VA == region_pa;
+ *   - the discovery header, the ctrl block and the alive counter live at region_pa; the
  *     AP reads them at region_pa through /dev/mem (it knows the PA: no scan).
- * MAP_VA == region_pa (identity). Tested live: a SECOND qurt_mapping_create call
+ * VA == region_pa (identity). Tested live: a SECOND qurt_mapping_create call
  * always fails (rc 2, whatever the VA scheme) - this firmware has exactly one spare
  * mapping slot. So this ONE call must cover everything sdrd needs too: MAP_BYTES is
  * big enough for the ctrl block AND the DMA ring (sdrd places the ring at
@@ -40,7 +40,7 @@
  *   - the ctrl block is in the mapped region, never in .text (.text is R+E for the DSP)
  *   - __attribute__((section(".text.entry"))) on the entry function
  *
- * Region layout at MAP_VA (== region_pa):
+ * Region layout at region_pa (VA == PA):
  *   +0x000  discovery header {u64 magic, u32 ctrl_va, u32 scratch_va, u32 version, pad}
  *   +0x020  ctrl block (RDBX protocol)
  *   +0x050  alive counter
@@ -67,7 +67,7 @@ typedef u32 (*fn_t)(u32, u32, u32);
 
 /* The poll loop sleeps between looks at the control block instead of spinning. A thread that never blocks keeps
  * the DSP awake (the rf_sandbox task slept on a timer), and the stock modem takes an exception within a minute when
- * the thread spins through ModemManager's start-up (reproduced 2026-11-30; see README). Polls are 4 ms while commands
+ * the thread spins through ModemManager's start-up (reproduced; see README). Polls are 4 ms while commands
  * flow and 50 ms after IDLE_SLOW_POLLS polls without one: the first command after an idle second waits at most 50 ms. */
 #define POLL_US_ACTIVE 4000ull
 #define POLL_US_IDLE   50000ull
@@ -82,9 +82,9 @@ typedef u32 (*fn_t)(u32, u32, u32);
 #ifndef DISC_MAGIC64
 #error "build with -DDISC_MAGIC64=0x...ull (the discovery magic, from the manifest)"
 #endif
-#ifndef MAP_VA
-#error "build with -DMAP_VA=0x... (the VA the region is mapped at)"
-#endif
+/* There is no MAP_VA: the region is mapped at VA == its physical base, which the AP derives from the device tree
+ * (hotpatch-apply: the last 8 MiB of the mpss reservation) and publishes in the mailbox. Nothing board specific is
+ * compiled into the thread: the same build runs on every phone that has that firmware. */
 #ifndef MAP_BYTES
 #error "build with -DMAP_BYTES=0x... (the mapping chunk size)"
 #endif
@@ -184,8 +184,8 @@ void hotpatch_entry(void *arg)
 {
     /* Map the DT-reserved region ourselves and keep the ctrl block there. The region PA comes from
      * the IMEM mailbox (the AP wrote it); qurt_mapping_create comes from its IAT slot. Both are read
-     * through inline asm (constant IMEM addresses - build rule 2). The region VA (MAP_VA) is a
-     * link-time constant, so the header stores below go through memw too (wr()). */
+     * through inline asm (constant IMEM addresses - build rule 2). The region VA (== region_pa) is
+     * the mailbox's value, a run-time one, and the header stores below go through memw too (wr()). */
     u32 region_pa, mapfn;
     (void)arg;
     region_pa = rd(MAP_PA_WORD);
@@ -194,23 +194,23 @@ void hotpatch_entry(void *arg)
     mapfn = rd(IAT_BASE + 4 * IAT_QURT_MAPPING_CREATE);
     if (mapfn == 0)
         return;                      /* qurt_mapping_create not in the IAT */
-    if (map_region(mapfn, MAP_VA, region_pa, MAP_BYTES) != 0)
+    if (map_region(mapfn, region_pa, region_pa, MAP_BYTES) != 0)
         return;                      /* mapping failed: no header, AP reports not-running */
 
-    /* discovery header at MAP_VA (the AP reads it at region_pa through /dev/mem) */
-    wr(MAP_VA + 0x00, (u32)((DISC_MAGIC64) & 0xffffffffu)); /* magic lo */
-    wr(MAP_VA + 0x04, (u32)((DISC_MAGIC64) >> 32));         /* magic hi */
-    wr(MAP_VA + 0x08, MAP_VA + CTRL_OFF);                   /* &ctrl    */
-    wr(MAP_VA + 0x0C, SCRATCH);                             /* &scratch */
-    wr(MAP_VA + 0x10, 1);                                   /* version  */
-    wr(MAP_VA + 0x14, 0);                                   /* pad      */
-    cleaninv(MAP_VA);
+    /* discovery header at region_pa (VA == PA; the AP reads it through /dev/mem) */
+    wr(region_pa + 0x00, (u32)((DISC_MAGIC64) & 0xffffffffu)); /* magic lo */
+    wr(region_pa + 0x04, (u32)((DISC_MAGIC64) >> 32));         /* magic hi */
+    wr(region_pa + 0x08, region_pa + CTRL_OFF);                /* &ctrl    */
+    wr(region_pa + 0x0C, SCRATCH);                             /* &scratch */
+    wr(region_pa + 0x10, 1);                                   /* version  */
+    wr(region_pa + 0x14, 0);                                   /* pad      */
+    cleaninv(region_pa);
 
     /* Continue on the thread's own stack in the region (the loop below never returns, so this frame is never
      * popped): the stack the stub asked the modem heap for served only to get here. Same pattern as sdr/dsp/mcdma.c. */
     {
-        register u32 r0v __asm__("r0") = MAP_VA + CTRL_OFF;
-        register u32 r3v __asm__("r3") = MAP_VA + STACK_TOP;
+        register u32 r0v __asm__("r0") = region_pa + CTRL_OFF;
+        register u32 r3v __asm__("r3") = region_pa + STACK_TOP;
         __asm__ volatile("{ r29 = r3 }\n\t{ call %2 }"
                          : "+r"(r0v)
                          : "r"(r3v), "s"(worker_loop)

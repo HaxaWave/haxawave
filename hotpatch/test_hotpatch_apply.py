@@ -160,8 +160,20 @@ def install(sim, state_file):
     hp.manifest_dirs_real = hp.manifest_dirs
     sim.dirs = [os.path.join(tempfile.gettempdir(), "hotpatch_test", "a")]  # one firmware installed
     hp.manifest_dirs = lambda hint: hp.manifest_dirs_real(hint) if hint else list(sim.dirs)
+    fake_dt(BASE_PA, 0x6000000)  # the phone's device tree: the mpss reservation (88 MiB image + the 8 MiB window)
     if os.path.exists(state_file):
         os.remove(state_file)
+
+
+def fake_dt(base, size):
+    """A device tree with one no-map reservation (mpss@base) for check_region_reserved()."""
+    # a fresh directory each time: the test replaces os.open & co. globally, so nothing could be removed (shutil.rmtree)
+    root = tempfile.mkdtemp(prefix="hotpatch_test_dt")
+    node = os.path.join(root, "mpss@%x" % base)
+    os.makedirs(node)
+    open(os.path.join(node, "reg"), "wb").write(struct.pack(">QQ", base, size))
+    open(os.path.join(node, "no-map"), "wb").close()
+    hp.DT_RESERVED = root
 
 
 def run(sim, *argv):
@@ -178,7 +190,8 @@ def run(sim, *argv):
 
 
 def main():
-    m = json.load(open(os.path.join(BUILD, "ftm_thread.json")))
+    fake_dt(BASE_PA, 0x6000000)       # the window comes from the device tree, as in the tool
+    m = hp.load_manifest(BUILD)
     th = m["thread"]
     th["state_file"] = os.path.join(tempfile.gettempdir(), "hotpatch_test_state")
     d1 = os.path.join(tempfile.gettempdir(), "hotpatch_test", "a")
@@ -318,6 +331,100 @@ def main():
     rc = run(sim, "--dir", d1, "--no-restart", "--keep-service")
     check(rc == 1, "modem not running: refuses")
     sim.modem = "running"
+
+    print("[8] the window must lie in a no-map reservation of the device tree (it was ordinary RAM on the LG: 0x94000000)")
+    check(hp.check_region_reserved(0x94000000, 0x400000).startswith("mpss@"),
+          "the Wileyfox window (mpss base + 88 MiB) is inside the reservation")
+    fake_dt(0x86800000, 0x6000000)  # the LG: mpss@86800000, 96 MiB, ends at 0x8c800000
+    check(hp.check_region_reserved(0x8C000000, 0x400000).startswith("mpss@"),
+          "the LG window 0x8c000000 is inside the LG's reservation")
+    try:
+        hp.check_region_reserved(0x94000000, 0x400000)
+        check(False, "the Wileyfox window on the LG's tree: must be refused")
+    except SystemExit as e:
+        check("not inside a no-map reserved-memory node" in str(e.code), "0x94000000 on the LG: refused with the reason")
+    try:
+        hp.check_region_reserved(0x8C600000, 0x400000)  # starts inside, ends past the reservation
+        check(False, "a window that sticks out of the reservation: must be refused")
+    except SystemExit:
+        check(True, "a window that sticks out of the reservation is refused")
+    hp.DT_RESERVED = "/nonexistent"
+    try:
+        hp.check_region_reserved(0x8C000000, 0x400000)
+        check(False, "no device tree: must be refused")
+    except SystemExit:
+        check(True, "no reserved-memory in the device tree: refused")
+    fake_dt(BASE_PA, 0x6000000)
+
+    print("[9] the window is derived from the device tree (nothing board specific in the manifest)")
+    fake_dt(0x8E800000, 0x6000000)
+    check(hp.dt_window() == 0x94000000, "Wileyfox tree (mpss@8e800000, 96 MiB) -> window 0x94000000")
+    fake_dt(0x86800000, 0x6000000)
+    check(hp.dt_window() == 0x8C000000, "LG tree (mpss@86800000, 96 MiB) -> window 0x8c000000")
+    fake_dt(0x86800000, 0x4A00000)
+    try:
+        hp.dt_window()
+        check(False, "a 74 MiB reservation: must give no window")
+    except hp.WindowError as e:
+        check("96 MiB" in str(e), "a 74 MiB reservation gives no window (the image would reach into it)")
+    hp.DT_RESERVED = "/nonexistent"
+    try:
+        hp.dt_window()
+        check(False, "no device tree: must give no window")
+    except hp.WindowError:
+        check(True, "no mpss node: no window")
+    # an old manifest has the window address baked into its thread: it must match this board, else it is refused
+    fake_dt(0x86800000, 0x6000000)
+    old = os.path.join(tempfile.gettempdir(), "hotpatch_test", "old")
+    new = os.path.join(tempfile.gettempdir(), "hotpatch_test", "new")
+    for d, drop in ((old, False), (new, True)):
+        os.makedirs(d, exist_ok=True)
+        for f in ("ftm_thread.json", "ftm_thread_entry.bin", "ftm_thread_stub.bin", "ftm_trampoline.bin", "test_program.bin"):
+            open(os.path.join(d, f), "wb").write(open(os.path.join(BUILD, f), "rb").read())
+        j = json.load(open(os.path.join(d, "ftm_thread.json")))
+        j["thread"]["map_va"] = j["thread"]["region_pa"] = "0x94000000"  # a Wileyfox-era manifest
+        if drop:
+            del j["thread"]["map_va"], j["thread"]["region_pa"]            # a manifest of the new format
+        json.dump(j, open(os.path.join(d, "ftm_thread.json"), "w"))
+    mo = hp.load_manifest(old)
+    check("rebuild" in mo["thread"].get("window_error", ""),
+          "an old manifest with 0x94000000 baked in is marked unusable on the LG, with the way out")
+    # the regression found on the phone: an unusable manifest of ANOTHER firmware must not stop the selection of the right one
+    oth = os.path.join(tempfile.gettempdir(), "hotpatch_test", "other")  # the manifest of ANOTHER firmware (old format)
+    os.makedirs(oth, exist_ok=True)
+    for f in ("ftm_thread.json", "ftm_thread_entry.bin", "ftm_thread_stub.bin", "ftm_trampoline.bin", "test_program.bin"):
+        open(os.path.join(oth, f), "wb").write(open(os.path.join(old, f), "rb").read())
+    jo = json.load(open(os.path.join(oth, "ftm_thread.json")))
+    for k in ("ftm_common_get_thermistor_read", "ftm_common_get_aclr"):
+        jo["resolved"][k]["orig32"] = "00" * 32          # other bytes at those addresses: not the firmware in memory
+    json.dump(jo, open(os.path.join(oth, "ftm_thread.json"), "w"))
+    sim.dirs = [oth, d1]
+    sim.load_firmware()
+    try:
+        d, mm2, st = hp.select_manifest(None, BASE_PA)
+        check(os.path.realpath(d) == os.path.realpath(d1), "an unusable manifest of another firmware does not block the selection")
+    except SystemExit as e:
+        check(False, "select_manifest exited because of another firmware's manifest: %s" % e)
+    sim.dirs = [d1]
+    # ... but when it IS the selected one, the tool refuses with that reason
+    rc = run(sim, "--dir", old, "--check")
+    check(rc != 0, "the selected manifest has the wrong window for this board: refused")
+    mm = hp.load_manifest(new)
+    check(mm["thread"]["region_pa"] == "0x8c000000" and mm["thread"]["map_va"] == "0x8c000000",
+          "a new-format manifest gets the LG's window from the device tree")
+    fake_dt(0x8E800000, 0x6000000)
+    check(hp.load_manifest(old)["thread"]["region_pa"] == "0x94000000", "the same old manifest is fine on the Wileyfox")
+
+    print("[10] --probe: a read-only report, with a verdict")
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = hp.probe()
+    out = buf.getvalue()
+    check("thread window" in out and "0x94000000..0x94800000" in out, "probe reports the derived window")
+    check("verdict:" in out and rc in (0, 1), "probe ends with a verdict")
+    check("TODO:" in out or rc == 0, "probe lists what is missing (here: the test env has no real board)")
+    fake_dt(BASE_PA, 0x6000000)
 
     print("\n%s" % ("ALL PASSED" if not failures else "FAILED: %s" % failures))
     sys.exit(1 if failures else 0)

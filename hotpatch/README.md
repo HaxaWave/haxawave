@@ -22,7 +22,7 @@ stopped. `sdrd` runs `hotpatch-apply` again when it finds no thread (the
 service does it before `sdrd` starts, `sdr-sdrd.service` - with `--no-restart`:
 at boot the modem has just come up, so the launch needs no restart of it).
 
-**Status (2026-11-29).** Everything here was developed and measured on the
+**Status.** Everything here was developed and measured on the
 stock image of one Wileyfox Swift; see [Verification](#verification) for what
 was run live and what was not. The custom-build route is built and host-tested
 but has not been run on a phone: it needs a dead-code window of that image
@@ -64,10 +64,10 @@ sudo hotpatch-apply --check && echo running
 sudo hotpatch-apply --dry-run      # says what it would do, writes nothing
 ```
 
-The `--set` values for the stock image are the ones verified on 2026-11-28/29
+The `--set` values for the stock image are the ones verified live
 (section [Verification](#verification)); another stock build (another
 phone, another version) has other addresses and needs its own analysis. For
-our build of 2026-11-23, copied from the phone as a split (no ELF of it
+our build, copied from the phone as a split (no ELF of it
 survives), the same command with `--ref` on two other builds of ours
 resolves nine slots by signature and anchors; the tenth is the twin routine
 (`calc_pll_programming`, two byte-identical copies): `--set slot3=0xc1fa02d4`,
@@ -127,16 +127,22 @@ Known caves (both run live):
 | image | fingerprint | cave | what it is |
 |---|---|---|---|
 | stock, Wileyfox Swift | `ad752b85c6a83edc` | `0xC10BCBD8`, 5028 B | `rmnet_sm_init`, never called; scratch `0xC10BCFD8`; no reference by either method. (`0xC09912AC` before: live code - see above) |
-| our build of 2026-11-23 (the phone's custom image) | `f4b7ad5d2f10cc5e` | `0xc0e85ae4`, 4156 B | `qmi_pbm_if_write_record`, never called; scratch `0xc0e85ee4`; no reference at all |
+| our build (the phone's custom image) | `f4b7ad5d2f10cc5e` | `0xc0e85ae4`, 4156 B | `qmi_pbm_if_write_record`, never called; scratch `0xc0e85ee4`; no reference at all |
 
 An image whose dead code comes in two pieces can take the scratch elsewhere
 (`--set scratch=0xVA`, 2 KiB of dead code): the resolver checks both windows.
 
 **The region.** Nothing the thread needs comes from the modem's heap and
-nothing is written to IMEM (the stock DSP cannot). The AP reserves 8 MiB above
-the modem images in the device tree (`pmos`, `0x94000000..0x94800000`, a window
-neither image uses) and publishes the region's physical base in an IMEM
-mailbox, `0x08600F7C`, which the DSP can read. The thread maps the region
+nothing is written to IMEM (the stock DSP cannot). The window is the LAST 8 MiB
+of the `mpss` reservation of the device tree (`nura`: 96 MiB, `no-map`; the
+images use at most 88 MiB). It is board specific - `0x94000000` on the Wileyfox
+Swift, `0x8c000000` on the LG-H340n - so it is **not in the manifest**:
+`hotpatch-apply` derives it (`mpss base + size - 8 MiB`), refuses a window that
+is not inside a `no-map` node (ordinary RAM would be overwritten by the DSP and
+the DMA, and the kernel would overwrite the control block), and publishes its
+physical base in an IMEM mailbox, `0x08600F7C`, which the DSP can read. No
+address is compiled into the thread, so one build serves every board with that
+firmware (`PORTING.md`). The thread maps the region
 itself with ONE `qurt_mapping_create` call (identity: VA == PA, uncached-shared,
 rwx; IAT slot 9) and keeps everything there:
 
@@ -187,19 +193,22 @@ thread's own (`qurt_mapping_create`). The table is not cleared by a modem
 restart, so every slot is written on every apply.
 
 **Finding the manifest.** Several firmwares can be installed at once, one
-directory each under `/usr/lib/hotpatch/<name>/` (`stock`, `custom`). Without
+directory each under `/usr/lib/hotpatch/<name>/` (`stock`, `custom`); the
+manifests of the stock firmware of each supported phone are in `manifests/`: `stock_wileyfox/` (the Wileyfox Swift's modem,
+fingerprint `ad752b85c6a83edc`) and `stock_lg/` (the LG Leon's factory V10b firmware, `7d031ee9852dd0e3`). The Nura card
+(`../nura/card`) carries all of them. Without
 `--dir`, `hotpatch-apply` looks at the firmware in memory: the manifest whose
 addresses hold either its snapshot of the original code (`orig32` of the handler
 and the cave) or its own modules is the right one. Two for one firmware is an
 error unless the state file names the one that launched the running thread.
-`sdrd` names the firmware it works with (`qcom-sdr-sdrd-fw`, `sdr/README.md`) and
+`sdrd` names the firmware it works with (`qcom-sdr-switch-fw use`, `sdr/README.md`) and
 switches the modem to it when another one runs; right after such a switch it
 calls `hotpatch-apply --no-restart` (the modem was restarted a moment before).
 The service does the same at boot, after waiting for the modem to come up:
 the launch costs no modem restart there. Every restart of the modem reshuffles
 its devices on the AP side, and the kernel of this phone with the audio
 drivers loaded has oopsed on that (a udev worker; PID 1 then hangs) - once,
-on two restarts in a row - so the fewer the better (`pmos/README.md`).
+on two restarts in a row - so the fewer the better (`nura/README.md`).
 
 **The state file** (`/run/sdr/hotpatch_thread`, `thread.state_file` in the
 manifest): `ctrl_pa`, `counter_pa`, `scratch_va`, `region_pa`, `ring_off`, the
@@ -240,8 +249,8 @@ recreated) before deploying. A verify failure says what to check and does not
 retry. Nothing is written to flash; `reboot` is the undo button.
 
 The region must be reserved in the device tree, or the AP and the DSP would
-write into memory the kernel uses: 96 MiB `mpss` (`pmos/kernel/patches/0004`).
-`hotpatch-apply` reads the reservation's base, not its size; `pmos/check_devmem.py`
+write into memory the kernel uses: 96 MiB `mpss` (`nura/wileyfox-swift/kernel/patches/0202`).
+`hotpatch-apply` reads the reservation's base, not its size; `nura/check_devmem.py`
 checks the size on the phone.
 
 ## Build rules (each was a real failure)
@@ -268,7 +277,7 @@ checks the size on the phone.
 
 ## Verification
 
-Live on the stock image (Wileyfox Swift, 2026-11-27 .. 29, before the unification):
+Live on the stock image (Wileyfox Swift, before the unification):
 
 - deploy (stub at `0xC0F94940`, live bytes matching), trigger, thread up,
   header at `0x94000000`, control block at `0x94000020`, `CALL_FN` round trip
@@ -276,7 +285,7 @@ Live on the stock image (Wileyfox Swift, 2026-11-27 .. 29, before the unificatio
   broken); a second mapping fails with rc 2;
 - the stream on that thread (`sdrd`): 7.65 and 14.29 MS/s measured on a band 8
   channel, the ring inside the mapping; band widening, free tuning and the
-  firmware's PLL routine through IAT slots 2, 3, 4 (the runs of 2026-11-29,
+  firmware's PLL routine through IAT slots 2, 3, 4 (the runs,
   before the unification). On a band 3 channel the stream then ran at 18 MS/s
   while 7.68 was programmed: the firmware leaves the sample-rate chain in
   another state, and `sdrd` now programs it from the table at every START
@@ -290,7 +299,7 @@ Offline, on the stock split (`firmware_split`, fingerprint `ad752b85c6a83edc`):
 and thread: manifest selection, the alive check (idle, inside a program, dead,
 a stale state file), the FTM launch end to end, `--via-sandbox` (31 checks).
 
-Live, both firmwares, with the unified code (2026-11-29, evening): the FTM
+Live, both firmwares, with the unified code: the FTM
 launch on stock by the new `hotpatch-apply` (restart, deploy, `CALL_FN`
 0x5A5A, state file); the service's `ExecStartPre` finding it running; streams
 at 7.68 MS/s (7.681 measured, 6002 records/s) on band 3 and band 8 channels
@@ -310,7 +319,7 @@ band 3 channel has not reappeared, but the state that caused it was never
 reproduced on purpose, so the proof is: every measurement lands on the
 programmed rate.
 
-Live, 2026-11-30, after the cave change (stock cave `0xC10BCBD8`) and with
+Live, after the cave change (stock cave `0xC10BCBD8`) and with
 the sleeping thread: two boots with the thread started by the service before
 the session began - 0 modem exceptions where every boot before had one
 (3 of 3 boots); ModemManager restarted twice with the thread alive - 0

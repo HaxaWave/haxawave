@@ -91,7 +91,6 @@ def main():
     entry_budget = th["entry_budget"]            # the entry must fit before the scratch (cave+0x400)
     handler      = r["ftm_common_get_thermistor_read"]
     disc_magic   = int(th["disc_magic64"], 16)
-    map_va       = int(th["map_va"], 16)
     map_bytes    = int(th["map_bytes"], 16)
     map_pa_word  = int(th["map_pa_word"], 16)
     # IAT slot of qurt_mapping_create (the thread maps its region through it)
@@ -114,7 +113,7 @@ def main():
     run([hb / "hexagon-gcc", *CFLAGS,
          "-DSCRATCH=0x%x" % scratch_va, "-DSCRATCH_BYTES=0x%x" % scratch_bytes,
          "-DDISC_MAGIC64=0x%xull" % disc_magic,
-         "-DMAP_VA=0x%x" % map_va, "-DMAP_BYTES=0x%x" % map_bytes,
+         "-DMAP_BYTES=0x%x" % map_bytes,
          "-DMAP_PA_WORD=0x%x" % map_pa_word, "-DIAT_QURT_MAPPING_CREATE=%d" % map_slot,
          "-c", here / "entry.c", "-o", out / "ftm_thread_entry.o"])
     # the thread maps its region through the IAT (qurt_mapping_create): no modem_mem_alloc defsym

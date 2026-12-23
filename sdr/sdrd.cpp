@@ -26,6 +26,10 @@
 //   STOP         -> stops the copy program and the sample server
 //   ONLINE       -> OK online: leaves the test mode (the modem works normally again and ModemManager is started);
 //                   the next START enters it again. Done by itself after IDLE_ONLINE seconds without a stream
+//   PATH [<gpio>:<0|1>,...|OFF] -> OK path=<spec|auto> driven=<gpios>
+//                   forces receive path (RF_PATH_SEL) pins for every band until PATH OFF; plain PATH shows the state
+//   BAND <n>|OFF -> OK band=<n> forced: every TUNE uses band n until BAND OFF (measurement aid)
+//   PINS         -> OK <gpio>=<level>/f<function> ...   (read-only: the receive path pins as the chip sees them)
 //   STATUS       -> OK state=<idle|running> rate=<Hz> band=<b> earfcn=<n> fc=<Hz> gain=<s> bw=<name> port=<rf port>
 //                   records=<n> late=<n> slips=<n> clients=<n>
 //
@@ -66,9 +70,14 @@ static const char*  g_blobs_path  = "/usr/lib/sdr/dsp_blobs.bin";
 static const char*  g_server_path = "/usr/lib/sdr/sample_server";
 static const char*  g_thread_state = "/run/sdr/hotpatch_thread"; // written by hotpatch-apply: where the thread is
 static const char*  g_hotpatch_apply = "/usr/local/bin/hotpatch-apply"; // starts the thread when it is not running
-// The firmware this service works with: FIRMWARE=stock|custom in g_sdrd_conf (set it with qcom-sdr-sdrd-fw), default
+// The firmware this service works with: FIRMWARE=stock|custom in g_sdrd_conf (set it with qcom-sdr-switch-fw use), default
 // stock; --firmware overrides the file. Read again at every START, so a change takes effect with the next stream.
 static const char*  g_sdrd_conf    = "/etc/qcom-sdr/sdrd.conf";
+// What differs from board to board and cannot be derived is declared in one KEY=value file per board, named by the first
+// entry of the device tree's "compatible" that has one (e.g. lg,c50.conf, longcheer,l8150.conf); sdrd.conf overrides it
+// key by key. Without a profile the SAFE defaults apply: no GPIO, no free tuning (see PORTING.md).
+static const char*  g_boards_dir   = "/usr/share/qcom-sdr/boards";
+static const char*  g_dt_compat    = "/proc/device-tree/compatible";
 static const char*  g_fw_switch    = "/usr/local/sbin/qcom-sdr-switch-fw"; // switches the modem between the two
 static const char*  g_fw_option    = 0;                                    // --firmware stock|custom
 static int          g_idle_online  = -1;   // --idle-online N: seconds without a stream before the test mode is left; -1: IDLE_ONLINE of the file
@@ -566,19 +575,62 @@ struct Band {
     int    num;
     double dl_low_mhz;
     int    e_lo, e_hi;
+    bool   ext; // not offered unless the board profile lists it in BANDS_ON (bands the card has but nobody has tried here)
 };
 static const Band  BANDS[] = { { 1, 2110.0, 0, 599 },     { 2, 1930.0, 600, 1199 },  { 3, 1805.0, 1200, 1949 },
                                { 4, 2110.0, 1950, 2399 }, { 5, 869.0, 2400, 2649 },  { 7, 2620.0, 2750, 3449 },
                                { 8, 925.0, 3450, 3799 },  { 17, 734.0, 5730, 5849 }, { 20, 791.0, 6150, 6449 },
-                               { 26, 859.0, 8690, 9039 }, { 27, 852.0, 9040, 9209 }, { 28, 758.0, 9210, 9659 } };
+                               { 26, 859.0, 8690, 9039 }, { 27, 852.0, 9040, 9209 }, { 28, 758.0, 9210, 9659 },
+                               { 10, 2110.0, 4150, 4749, true }, { 12, 729.0, 5010, 5179, true },
+                               { 25, 1930.0, 8040, 8689, true }, { 30, 2350.0, 9770, 9869, true } };
 static const int   NBANDS  = (int)(sizeof BANDS / sizeof BANDS[0]);
 // The firmware builds its per-band tables only for the bands in its factory mask (3, 7 and 20). Where the mask can be
 // widened (the nv_bands program exists) every band of BANDS is usable. Where it cannot (the firmware's table builder is
 // not in the IAT: its address is not known for this image), a channel of any other band makes the test mode fail: ns501
 // gets no answer and the modem's worker thread dies (bands 8 and 27 did so on the phone, on the stock image before the
 // builder was found). Such bands are not offered, and a frequency in them is tuned some other way or refused.
+static bool cfg_get(const char* key, char* out, size_t n);
+// BANDS_OFF=27,26 (board profile or sdrd.conf): LTE bands this board's RF card cannot tune. A channel of such a band is
+// accepted by the firmware's test mode, which then never answers (ns501: no response) and refuses everything after it
+// (ns500 status=2) until the phone is rebooted. Measured: band 27 (868 MHz) on the LG-H340n.
+static bool cfg_list_has(const char* key, int num, bool* present)
+{
+    char v[160];
+    if (!cfg_get(key, v, sizeof v)) {
+        if (present)
+            *present = false;
+        return false;
+    }
+    if (present)
+        *present = true;
+    for (const char* p = v; *p;) {
+        char* e;
+        long  b = strtol(p, &e, 10);
+        if (e == p) {
+            p++;
+            continue;
+        }
+        if (b == num)
+            return true;
+        p = e;
+    }
+    return false;
+}
+static bool band_off(int num) { return cfg_list_has("BANDS_OFF", num, 0); }
+// BANDS_ON=1,2,3,... (board profile, taken from the firmware's own RF card):
+// when present, only these bands are used. A band marked ext in BANDS needs to be listed here.
 static bool band_ok(int num)
 {
+    if (band_off(num))
+        return false;
+    bool present = false;
+    bool listed  = cfg_list_has("BANDS_ON", num, &present);
+    if (present && !listed)
+        return false;
+    if (!present)
+        for (int i = 0; i < NBANDS; i++)
+            if (BANDS[i].num == num && BANDS[i].ext)
+                return false;
     if (have_blob("nv_bands"))
         return true;
     return num == 3 || num == 7 || num == 20;
@@ -824,17 +876,34 @@ struct Route {
 // level. The smoothed best wins (mean over +-20 MHz); the current method is kept unless another is more than 4 dB
 // better, which avoids switching back and forth between near equals.
 static const Route ROUTES[] = { { 735.0, 755.0, 0, 0 },   { 755.0, 785.0, 28, 0 },  { 788.0, 824.0, 20, 0 },
-                                { 825.0, 845.0, 0, 0 },   { 849.0, 872.0, 27, 0 },  { 875.0, 895.0, 5, 0 },
+                                { 825.0, 845.0, 0, 0 },   { 849.0, 872.0, 27, 0 },  { 866.0, 872.0, 5, 0 },   { 875.0, 895.0, 5, 0 },
                                 { 895.0, 925.0, 0, 0 },   { 925.0, 960.0, 8, 0 },   { 960.0, 995.0, 0, 0 },
-                                { 1195.0, 2105.0, 0, 1 }, { 2107.0, 2155.0, 4, 0 }, { 2155.0, 2173.0, 1, 0 },
+                                { 1195.0, 2105.0, 0, 1 }, // free-b3: the rows with band 0 are free tuning, see FREE_ROUTES
+                                { 2107.0, 2155.0, 4, 0 }, { 2155.0, 2173.0, 1, 0 },
                                 { 2175.0, 2185.0, 0, 2 }, { 2195.0, 2615.0, 0, 2 }, { 2617.0, 2693.0, 7, 0 } };
 static const int   NROUTES  = (int)(sizeof ROUTES / sizeof ROUTES[0]);
+static bool        cfg_get(const char* key, char* out, size_t n);
+// Free tuning (the receiver's own tuning scripts, ccs_replay) is calibrated on one board's RF card; whether it works on
+// another is declared in its profile (FREE_ROUTES=1) once somebody has tried. Default: off.
+static bool        free_routes_enabled()
+{
+    char v[16];
+    return cfg_get("FREE_ROUTES", v, sizeof v) && atoi(v) != 0;
+}
+// BAND <n> (control port): a measurement aid. Every TUNE uses band n (when it is allowed on this board and the frequency is
+// within its reach) until BAND OFF; it shows how two bands that cover the same frequency (5 / 26, 4 / 10, 2 / 25, 12 / 17) differ.
+static int         g_force_band = 0;
 static bool        choose_route(double hz, u32* earfcn, double* lo, const FreeRange** R)
 {
+    if (g_force_band) {
+        char m[8];
+        snprintf(m, sizeof m, "B%d", g_force_band);
+        return force_method(m, hz, earfcn, lo, R);
+    }
     // Free tuning (the receiver's own tuning script) needs ccs_replay. When it is absent (the firmware
     // function it calls is not in the IAT), skip the free-tuning routes and fall through to the LTE-band
     // channel so an in-band frequency still tunes with the built-in wtr4905 path.
-    bool free_ok = have_blob("ccs_replay");
+    bool free_ok = have_blob("ccs_replay") && free_routes_enabled();
     double mhz = hz / 1e6;
     for (int i = 0; i < NROUTES; i++) {
         if (mhz < ROUTES[i].lo_mhz || mhz >= ROUTES[i].hi_mhz)
@@ -1343,7 +1412,8 @@ static bool enable_bands()
     }
     u64 mask = 0;
     for (int i = 0; i < NBANDS; i++)
-        mask |= 1ull << (BANDS[i].num - 1);
+        if (band_ok(BANDS[i].num))
+            mask |= 1ull << (BANDS[i].num - 1);
     u64 st[2] = { mask, 0 };
     u32 at    = (u32)(g_block + 2048); // the DSP address of the mask (the block is identity mapped)
     if (!mem_write(g_block + 2048, st, sizeof st))
@@ -1376,8 +1446,19 @@ static void tlmm_wr(u64 a, u32 v)
 {
     mem_write(a, &v, 4);
 }
+// PATH_PINS=1 (board profile or sdrd.conf) lets sdrd drive the three pins: the pin numbers above and the level they need
+// were measured on the Wileyfox Swift's board and mean nothing known on another one, so the default is OFF (the firmware
+// keeps the pins) and only a profile that says otherwise turns it on.
+static bool cfg_get(const char* key, char* out, size_t n);
+static bool path_pins_enabled()
+{
+    char v[16];
+    return cfg_get("PATH_PINS", v, sizeof v) && atoi(v) != 0;
+}
 static void set_path_pins(bool high)
 {
+    if (!path_pins_enabled())
+        return;
     if (high) {
         for (int i = 0; i < 3; i++) {
             u64 a   = TLMM_BASE + 0x1000ull * PATH_PINS[i];
@@ -1398,6 +1479,94 @@ static void set_path_pins(bool high)
         }
         g_pins_driven = false;
         logf_("receive path pins released");
+    }
+}
+// ---- per-band receive path lines from the board profile
+// PATH_B<n>=<gpio>:<0|1>,... (profile): the GRFC lines (RF_PATH_SEL_xx) that the firmware's card does not set for band n.
+// Read them from the card of the phone's own firmware (the phone's README) and confirm by measurement.
+// PATH <spec> (control port) overrides them for every band until PATH OFF; the pins are plain outputs while driven and
+// go back to the firmware (function GRFC) when the band changes. Only the RF_PATH_SEL pins of the MSM8916 are accepted.
+static bool      g_pin_drv[192];
+static char      g_pin_manual[96] = "";
+static bool      g_pin_manual_on  = false;
+static bool path_gpio_ok(int g)
+{
+    static const int OK[] = { 74, 75, 76, 77, 78, 79, 80, 83, 84, 85, 86, 88, 89, 90, 91, 92, 93, 94 };
+    for (unsigned i = 0; i < sizeof OK / sizeof OK[0]; i++)
+        if (OK[i] == g)
+            return true;
+    return false;
+}
+static int parse_pins(const char* s, int* g, int* l, int max)
+{
+    int n = 0;
+    while (*s && n < max) {
+        char* e;
+        long  a = strtol(s, &e, 10);
+        if (e == s || *e != ':')
+            return -1;
+        long v = strtol(e + 1, &e, 10);
+        if (!path_gpio_ok((int)a) || (v != 0 && v != 1))
+            return -1;
+        g[n] = (int)a;
+        l[n] = (int)v;
+        n++;
+        s = (*e == ',') ? e + 1 : e;
+        if (*e && *e != ',')
+            return -1;
+    }
+    return n;
+}
+static void pin_drive(int gpio, int lvl)
+{
+    u64 a   = TLMM_BASE + 0x1000ull * gpio;
+    u32 cfg = tlmm_rd(a);
+    tlmm_wr(a + 4, lvl ? 2 : 0);
+    tlmm_wr(a, (cfg & ~(7u << 2)) | 0x200u); // function 0 (GPIO), output enabled
+    g_pin_drv[gpio] = true;
+}
+static void pin_free(int gpio)
+{
+    if (!g_pin_drv[gpio])
+        return;
+    u64 a = TLMM_BASE + 0x1000ull * gpio;
+    tlmm_wr(a + 4, 0);
+    tlmm_wr(a, (tlmm_rd(a) & ~(7u << 2)) | (1u << 2)); // back to GRFC (function 1)
+    g_pin_drv[gpio] = false;
+}
+// band < 0: release everything
+static void apply_band_pins(int band)
+{
+    char        v[96] = "";
+    const char* spec  = 0;
+    if (band >= 0) {
+        if (g_pin_manual_on)
+            spec = g_pin_manual;
+        else if (band > 0) {
+            char key[32];
+            snprintf(key, sizeof key, "PATH_B%d", band);
+            if (cfg_get(key, v, sizeof v))
+                spec = v;
+        }
+    }
+    int g[8], l[8];
+    int n = spec ? parse_pins(spec, g, l, 8) : 0;
+    if (n < 0) {
+        logf_("path lines '%s' ignored: only GPIO 74-80, 83-86, 88-94 as <gpio>:<0|1>", spec);
+        n = 0;
+    }
+    bool want[192] = {};
+    for (int i = 0; i < n; i++)
+        want[g[i]] = true;
+    for (int i = 0; i < 192; i++)
+        if (g_pin_drv[i] && !want[i]) {
+            pin_free(i);
+            logf_("path pin GPIO %d released", i);
+        }
+    for (int i = 0; i < n; i++) {
+        if (!g_pin_drv[g[i]])
+            logf_("path pin GPIO %d driven %d (band %d)", g[i], l[i], band);
+        pin_drive(g[i], l[i]);
     }
 }
 static bool ns_up()
@@ -1468,6 +1637,7 @@ static bool ftm_up(u32 earfcn)
     detect_frontend(b->num);
     apply_frontend(b->num);
     set_path_pins(b->num == 8);
+    apply_band_pins(b->num);
     return true;
 }
 // Free tuning: replay the receiver's tuning script with the PLL words of the wanted frequency.
@@ -1525,6 +1695,7 @@ static bool ftm_up_free(const FreeRange* R, double lo_hz)
     // band 8 sets them, a tuning script does not: where the script tunes into that range the pins are driven here,
     // everywhere else they are handed back.
     set_path_pins(lo_hz >= 925e6 && lo_hz < 960e6);
+    apply_band_pins(0);
     logf_("tuned to %.3f MHz with the %s script, %d/%d block registers (script %.0f ms, gain/filter %.0f ms)",
           lo_hz / 1e6,
           R->fam,
@@ -1873,9 +2044,9 @@ static bool thread_live()
     return false;
 }
 // A setting of the configuration file (a shell-style file: KEY=value lines, '#' comments), read afresh at every call.
-static bool conf_get(const char* key, char* out, size_t n)
+static bool conf_file_get(const char* file, const char* key, char* out, size_t n)
 {
-    FILE* f = fopen(g_sdrd_conf, "r");
+    FILE* f = fopen(file, "r");
     if (!f)
         return false;
     char   line[256];
@@ -1893,6 +2064,41 @@ static bool conf_get(const char* key, char* out, size_t n)
     }
     fclose(f);
     return got;
+}
+static bool conf_get(const char* key, char* out, size_t n)
+{
+    return conf_file_get(g_sdrd_conf, key, out, n);
+}
+// The board profile: the first compatible string of the device tree that has a file in g_boards_dir (found once).
+static const char* board_profile()
+{
+    static bool        done = false;
+    static char        path[300];
+    static const char* found = 0;
+    if (done)
+        return found;
+    done = true;
+    FILE* f = fopen(g_dt_compat, "rb");
+    if (!f)
+        return 0;
+    char   buf[512];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    for (size_t i = 0; i < n && !found; i += strlen(buf + i) + 1) {
+        snprintf(path, sizeof path, "%s/%s.conf", g_boards_dir, buf + i);
+        if (access(path, R_OK) == 0)
+            found = path;
+    }
+    return found;
+}
+// A setting: sdrd.conf first (the owner's choice), then the board profile; false when neither has it.
+static bool cfg_get(const char* key, char* out, size_t n)
+{
+    if (conf_get(key, out, n))
+        return true;
+    const char* p = board_profile();
+    return p && conf_file_get(p, key, out, n);
 }
 
 // The firmware this service works with, as named in its configuration (FIRMWARE=stock|custom, --firmware overrides):
@@ -2057,6 +2263,7 @@ static bool go_online()
     unsigned char r[1200], z[10] = {};
     stop_stream();
     set_path_pins(false);
+    apply_band_pins(-1);
     if (!ftm_ns(NS_STOP, z, 0, 8, NS_OK, NS_ALREADY_DONE, r, 0))
         logf_("the test did not stop cleanly (ns504): going on");
     const unsigned char online[3] = { 0x29, 0x04, 0x00 };
@@ -2203,7 +2410,7 @@ static void handle(int fd, char* line)
                               BANDS[i].num,
                               BANDS[i].dl_low_mhz,
                               earfcn_to_hz(&BANDS[i], (u32)BANDS[i].e_hi) / 1e6);
-        for (int i = 0; g_nfam && have_blob("ccs_replay") && i < NFREE; i++)
+        for (int i = 0; g_nfam && have_blob("ccs_replay") && free_routes_enabled() && i < NFREE; i++)
             n += snprintf(b + n, sizeof b - n, " 0:%.1f-%.1f", FREE[i].lo_mhz, FREE[i].hi_mhz);
         reply(fd, "%s", b);
     } else if (!strcmp(line, "TUNE")) {
@@ -2258,6 +2465,56 @@ static void handle(int fd, char* line)
             else
                 reply(fd, "OK bw=%s", BW_NAME[g_want_bw]);
         }
+    } else if (!strcmp(line, "BAND")) {
+        if (!sp || !*sp)
+            reply(fd, "OK band=%s", g_force_band ? "forced" : "auto");
+        else if (!strcmp(sp, "OFF")) {
+            g_force_band = 0;
+            reply(fd, "OK band=auto");
+        } else {
+            int n = atoi(sp);
+            if (n > 0 && band_ok(n)) {
+                g_force_band = n;
+                reply(fd, "OK band=%d forced (BAND OFF to undo)", n);
+            } else
+                reply(fd, "ERR band %d is not offered on this board", n);
+        }
+    } else if (!strcmp(line, "PATH")) {
+        if (!sp || !*sp) {
+            char b[200];
+            int  n = snprintf(b, sizeof b, "OK path=%s driven=", g_pin_manual_on ? g_pin_manual : "auto");
+            for (int i = 0; i < 192; i++)
+                if (g_pin_drv[i])
+                    n += snprintf(b + n, sizeof b - n, "%d ", i);
+            reply(fd, "%s", b);
+        } else if (!strcmp(sp, "OFF")) {
+            g_pin_manual_on = false;
+            apply_band_pins(g_ns_up ? g_cur_band : -1);
+            reply(fd, "OK path=auto");
+        } else {
+            int g[8], l[8];
+            if (parse_pins(sp, g, l, 8) < 0)
+                reply(fd, "ERR PATH <gpio>:<0|1>[,...] with GPIO 74-80, 83-86, 88-94, or PATH OFF");
+            else if (!g_ns_up)
+                reply(fd, "ERR the test mode is not up (START first)");
+            else {
+                snprintf(g_pin_manual, sizeof g_pin_manual, "%s", sp);
+                g_pin_manual_on = true;
+                apply_band_pins(g_cur_band ? g_cur_band : 0);
+                reply(fd, "OK path=%s", g_pin_manual);
+            }
+        }
+    } else if (!strcmp(line, "PINS")) {
+        // read-only: level and function of the receive path pins as the chip sees them
+        char b[400];
+        int  n = snprintf(b, sizeof b, "OK");
+        static const int OK[] = { 74, 75, 76, 77, 78, 79, 80, 83, 84, 85, 86, 88, 89, 90, 91, 92, 93, 94 };
+        for (unsigned i = 0; i < sizeof OK / sizeof OK[0]; i++) {
+            u64 a   = TLMM_BASE + 0x1000ull * OK[i];
+            u32 cfg = tlmm_rd(a), io = tlmm_rd(a + 4);
+            n += snprintf(b + n, sizeof b - n, " %d=%u/f%u", OK[i], io & 1, (cfg >> 2) & 7);
+        }
+        reply(fd, "%s", b);
     } else if (!strcmp(line, "START")) {
         bool started = false;
         bool thread_ok = ensure_thread();
@@ -2378,6 +2635,10 @@ int main(int argc, char** argv)
             g_sdrd_conf = argv[++i];
         else if (!strcmp(argv[i], "--idle-online") && i + 1 < argc)
             g_idle_online = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--boards-dir") && i + 1 < argc)
+            g_boards_dir = argv[++i];
+        else if (!strcmp(argv[i], "--dt-compatible") && i + 1 < argc)
+            g_dt_compat = argv[++i];
         else if (!strcmp(argv[i], "--oem")) {
             // accepted and ignored: the former switch for the stock firmware, which is no special case
         }
@@ -2387,12 +2648,21 @@ int main(int argc, char** argv)
             fprintf(stderr,
                     "usage: sdrd [--blobs FILE] [--moving-ms N] [--luts FILE] [--tune FILE] [--sample-server FILE] "
                     "[--control-port N] [--sample-port N] [--queue-mb N] [--thread-state FILE] [--hotpatch-apply PATH] "
-                    "[--config FILE] [--firmware stock|custom] [--idle-online SECONDS]\n");
+                    "[--config FILE] [--firmware stock|custom] [--idle-online SECONDS] [--boards-dir DIR] [--dt-compatible FILE]\n");
             return 2;
         }
     }
     logf_("DSP programs on the hotpatch worker thread (%s); block %u B, %u records; firmware: %s", g_thread_state,
           BLOCK_BYTES, RING_RECS, g_fw_option ? g_fw_option : g_sdrd_conf);
+    {
+        char off[64] = "", on[160] = "";
+        cfg_get("BANDS_OFF", off, sizeof off);
+        cfg_get("BANDS_ON", on, sizeof on);
+        logf_("bands: BANDS_ON=%s", on[0] ? on : "- (all but the ext ones)");
+        logf_("board profile: %s; PATH_PINS=%d FREE_ROUTES=%d BANDS_OFF=%s (safe defaults without a profile; sdrd.conf overrides)",
+              board_profile() ? board_profile() : "none", (int)path_pins_enabled(), (int)free_routes_enabled(),
+              off[0] ? off : "-");
+    }
     signal(SIGPIPE, SIG_IGN);
     // no SA_RESTART: accept() returns
     {

@@ -6,6 +6,7 @@
 #       sound works; enable it (remove the suffix, reboot) only if the kernel oopses on modem restarts
 #   - qcom-sdr-switch-fw: the firmware the modem starts from: the stock one or a custom image in /var/lib/qcom-sdr/modem
 #       (see ../firmware/install_firmware.sh); the phone stays on the stock firmware until you ask for the custom one
+#   - board profiles /usr/share/qcom-sdr/boards/<DT compatible>.conf: what differs per board and cannot be derived (see PORTING.md)
 #   - /etc/qcom-sdr/sdrd.conf: the firmware the sample service works with (stock by default; sdrd switches the modem to it
 #       when another one runs) - "sudo qcom-sdr-switch-fw use custom" to change
 #   - qcom-sdr-modem-fw.service (installed, NOT enabled): use the custom image at every boot
@@ -38,6 +39,7 @@ sudo sh -c "
   [ -f /etc/qcom-sdr/modem-fw.conf ] || cp /tmp/sdr_rootfs/etc/qcom-sdr/modem-fw.conf /etc/qcom-sdr/
   [ -f /etc/qcom-sdr/sdrd.conf ] || cp /tmp/sdr_rootfs/etc/qcom-sdr/sdrd.conf /etc/qcom-sdr/
   cp -a /tmp/sdr_rootfs/usr/local/sbin/. /usr/local/sbin/
+  mkdir -p /usr/share/qcom-sdr/boards && cp -a /tmp/sdr_rootfs/usr/share/qcom-sdr/boards/. /usr/share/qcom-sdr/boards/
   cp -a /tmp/sdr_rootfs/etc/systemd/system/. /etc/systemd/system/
   systemctl daemon-reload
   systemctl enable sdr-tty-closing-wait.service

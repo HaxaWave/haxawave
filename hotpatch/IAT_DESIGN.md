@@ -1,6 +1,6 @@
 # IAT (Import Address Table): firmware-portable DSP programs
 
-Status: implemented (2026-11-28/29); live on the stock image. The slot list is
+Status: implemented; live on the stock image. The slot list is
 `IAT` in `hotpatch/resolve_addrs.py` - the single place that defines it.
 
 ## Problem

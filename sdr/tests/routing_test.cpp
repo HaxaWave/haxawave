@@ -64,16 +64,24 @@ static void check(const char* set, const Want& r)
 
 int main()
 {
+    // The routes below are those of a board whose profile enables free tuning (FREE_ROUTES=1: the Wileyfox Swift, where
+    // the ROUTES table was measured). Without that setting sdrd uses the hardware grid only (test_board_profile.cpp).
+    {
+        FILE* f = fopen("/tmp/routing_test_sdrd.conf", "w");
+        fputs("FREE_ROUTES=1\n", f);
+        fclose(f);
+        g_sdrd_conf = "/tmp/routing_test_sdrd.conf";
+    }
     printf("[1] every program (a custom build): all bands, all free ranges\n");
     setblobs({ "reg_read", "reg_write", "mem_alloc", "mcdma", "ccs_replay", "pll_calc", "nv_bands" }, 2);
     const Want full[] = { { 806, 20, 0, 6300 },    { 869, 27, 0, 9209 },     { 935, 8, 0, 3550 },
                            { 1842.5, 0, "b3", 0 },  { 1879, 0, "b3", 0 },      { 2140, 4, 0, 2250 },
                            { 2650, 7, 0, 3050 } };
     for (const Want& r : full) check("custom", r);
-    int offered = 0;
-    for (int i = 0; i < NBANDS; i++) offered += band_ok(BANDS[i].num);
-    printf("  %s custom: every band offered (%d of %d)\n", offered == NBANDS ? "ok  " : "FAIL", offered, NBANDS);
-    g_failed += offered != NBANDS;
+    int offered = 0, core = 0;
+    for (int i = 0; i < NBANDS; i++) { offered += band_ok(BANDS[i].num); core += !BANDS[i].ext; }
+    printf("  %s custom: every non-ext band offered (%d of %d; the ext ones need BANDS_ON)\n", offered == core ? "ok  " : "FAIL", offered, core);
+    g_failed += offered != core;
 
     printf("[2] no nv_bands, ccs_replay present: factory bands only, the rest by script where one exists\n");
     setblobs({ "reg_read", "reg_write", "mem_alloc", "mcdma", "ccs_replay", "pll_calc" }, 2);

@@ -27,7 +27,7 @@ stream's ring buffer in a memory region the kernel reserved for it, and the
 programs call firmware functions through a table (`../hotpatch/IAT_DESIGN.md`)
 that `hotpatch-apply` fills for the firmware in memory: one `dsp_blobs.bin` for
 every firmware. Which firmware that is, is sdrd's setting: `FIRMWARE=stock|custom`
-in `/etc/qcom-sdr/sdrd.conf` (default stock; `sudo qcom-sdr-sdrd-fw custom` to
+in `/etc/qcom-sdr/sdrd.conf` (default stock; `sudo qcom-sdr-switch-fw use custom` to
 change it). At every stream start sdrd looks at what the modem runs and switches
 it to that firmware only when another one runs.
 
@@ -121,10 +121,11 @@ method does not change what you see, only the sensitivity: it differs by up to
 ## Requirements
 
 - The phone runs Nura with the slightly patched kernel (`/dev/mem`, DIAG port,
-  the 96 MiB modem region), installed as described in `../pmos`; the hotpatch
+  the 96 MiB modem region), installed as described in `../nura`; the hotpatch
   of the firmware it runs (`../hotpatch`: the stock image needs no firmware
   install, a custom one `../firmware`); and is reachable over the USB network
-  (default `172.16.42.1`).
+  (default `172.16.42.1`, the Wileyfox Swift's; every phone of `nura/card` has its own, e.g. the LG Leon's is `172.16.43.1`: `host=`,
+  `QCOM_PHONE_HOST`, the argument of `start.sh` and `install.sh`).
 - Build host: Docker, python3, cmake, a C++ compiler, the SoapySDR development
   files (Debian/Ubuntu: `libsoapysdr-dev`), and a firmware build directory from
   `../firmware/build.sh` (the receiver tables `wtr_luts.bin` are read from that
@@ -218,7 +219,7 @@ times per second.
 `sdrd` (unit `sdr-sdrd.service`): `--firmware stock|custom` the firmware to work
 with, instead of `FIRMWARE` in `/etc/qcom-sdr/sdrd.conf` (`--config FILE` names
 another file); the file is read at every stream start, so
-`sudo qcom-sdr-sdrd-fw custom` takes effect with the next stream and needs no
+`sudo qcom-sdr-switch-fw use custom` takes effect with the next stream and needs no
 restart. `IDLE_ONLINE=N` in the same file (or `--idle-online N`): seconds
 without a stream after which `sdrd` leaves the test mode (see above; 0: never).
 `--queue-mb N` size of the sender queue
