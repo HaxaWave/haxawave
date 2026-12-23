@@ -14,9 +14,9 @@ One build of the kernel, all its modules and the device tree of every board (gcc
 
 | change | why | where |
 |---|---|---|
-| `CONFIG_STRICT_DEVMEM=n` + patch `0002` | `/dev/mem` must read **and write** any physical range: the modem's `no-map` memory (the DSP worker thread, the sample ring) | `kernel/patches/0002-*.patch` |
-| patch `0003` | the modem DIAG channel as `/dev/wwan0qcdm0`; the factory test mode is driven through it | `kernel/patches/0003-*.patch` |
-| patch `0004` | the display's VBIF QoS (inert without a `vbif_phys` region in the device tree) | `kernel/patches/0004-*.patch` |
+| `CONFIG_STRICT_DEVMEM=n` + patch `0001` | `/dev/mem` must read **and write** any physical range: the modem's `no-map` memory (the DSP worker thread, the sample ring) | `kernel/patches/0001-*.patch` |
+| patch `0002` | the modem DIAG channel as `/dev/wwan0qcdm0`; the factory test mode is driven through it | `kernel/patches/0002-*.patch` |
+| patch `0003` | the display's VBIF QoS (inert without a `vbif_phys` region in the device tree) | `kernel/patches/0003-*.patch` |
 | `mpss` reservation >= 96 MiB, `no-map` | 88 MiB for a custom modem image + the 8 MiB window of the DSP worker thread above it | the board's own DTS patch, in `nura/<board>/kernel/patches/` |
 
 Check on the phone, as root: `check_devmem.py` (the kernel settings, the size of the `mpss` reservation from the device tree,
@@ -37,7 +37,7 @@ and refuses a window outside it.
 - `qcom-sdr-modem-fw.service` (installed, not enabled): the custom image at every boot (`qcom-sdr-switch-fw boot`).
 
 ```sh
-bash nura/install_config.sh user@172.16.42.1   # on a running phone that is not made by card/; idempotent
+bash nura/install_config.sh user@172.16.42.1   # a Nura installed in the phone's memory (not started from a card); idempotent
 ```
 
 ## 3. The card (`card/`)

@@ -12,8 +12,8 @@ What this board needs:
     (`0x94000000`..`0x94800000`) for the SDR's DSP worker thread (haxawave `hotpatch/`): its control block and DMA ring live
     there, mapped by the DSP itself, so the kernel must not use them. Neither the stock image (ends at `0x93800000`) nor a custom
     one reaches that window.
-- **the rest is common**: `/dev/mem` (patch `0002`), the DIAG port (`0003`), the board profile
-  `../rootfs/usr/share/qcom-sdr/boards/longcheer,l8150.conf` and the board's host name in `../card/overlay/usr/share/nura/`.
+- **the rest is common**: `/dev/mem` (patch `0001`), the DIAG port (`0002`), the board profile
+  `../rootfs/usr/share/qcom-sdr/boards/longcheer,l8150.conf` (it holds the board's host name and the settings of the card too).
 - **the modem's EFS**: the first time the card runs in this phone, `nura-efs` copies the phone's own partitions `modemst1`, `modemst2`,
   `fsc`, `fsg` to the card (read only, twice, the copies must agree), into a directory of this phone (`../card/README.md`, "The modem's EFS").
   The card's rmtfs works on those copies as files, so it never writes to the eMMC. Note that the Nura in the internal memory works on the

@@ -29,8 +29,8 @@ open('/work/Image.base', 'wb').write(zlib.decompressobj(31).decompress(d))
 PY
 bash scripts/extract-ikconfig /work/Image.base > /work/config.base
 cp /work/config.base .config
-# the changes: /dev/mem readable and writable (patch 0002), our release name, suspend to RAM (the Nura kernel has none; the LG Leon
-# sleeps and wakes with it), the MSM8916 interconnect driver (the display's bandwidth vote, patch 0006), and no BTF: nothing here
+# the changes: /dev/mem readable and writable (patch 0001), our release name, suspend to RAM (the Nura kernel has none; the LG Leon
+# sleeps and wakes with it), the MSM8916 interconnect driver (the display's bandwidth vote, patch 0005), and no BTF: nothing here
 # uses eBPF, and BTF of a module has to match the kernel's. CFI (clang only) and LTO leave with the compiler: the configuration is
 # regenerated for gcc by olddefconfig.
 scripts/config --file .config -d STRICT_DEVMEM -d IO_STRICT_DEVMEM -e DEVMEM

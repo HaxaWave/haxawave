@@ -25,17 +25,17 @@ at its top.
   it stays for development.
 - **`0004-soc-id-msm8916`**: the chip reports SoC id 0x2000 (MSM8916)
   (`config/8936.genns/ms/image_cfg.xml`).
-- **`0006-rfc-lte-grfc-pa-only-with-pa-on`**: the generic power amplifier
+- **`0005-rfc-lte-grfc-pa-only-with-pa-on`**: the generic power amplifier
   switched by GRFC lines (RF control pins of the modem chip) is added only to
   LTE bands that have a `PA_ON` signal (`rfc_lte.cpp`).
-- **`0007-rf-sandbox-task`**: the `rf_sandbox` task through which the host can
+- **`0006-rf-sandbox-task`**: the `rf_sandbox` task through which the host can
   run code on the modem DSP at any time (`rfa/rf/task/common/`), and a writable
   IMEM mapping for its address table (`config/8916/ms/cust_config.xml`). The
   sample stream no longer depends on it: it runs on the hotpatch worker thread
   (`../hotpatch`) on this firmware as on the stock one. The task stays for
   development - it can start that thread without a modem restart
   (`hotpatch-apply --via-sandbox`) - and the patches are not changed here.
-- **`0008-rfc-china-v2-real-hardware-data`**: the `china_v2` RF card lists
+- **`0007-rfc-china-v2-real-hardware-data`**: the `china_v2` RF card lists
   devices (an ASM front-end module and extra tuners) that this board does not
   carry; its device list, device counts and GSM receive ports are matched to
   what the real hardware firmware uses, and the GSM antenna-switching sequence
@@ -99,7 +99,7 @@ and builds the firmware inside it. Result: `WORKDIR/out/pil/modem.mdt` and
 ## Install on the phone
 
 ```
-bash ../nura/install_config.sh                  # once: installs qcom-sdr-switch-fw and the other helpers
+bash ../nura/install_config.sh                  # once, only for a Nura installed in the phone's memory (the card has the helpers already)
 bash install_firmware.sh WORKDIR/out/pil        # copies the image to /var/lib/qcom-sdr/modem (asks for the passwords)
 ssh -t user@172.16.42.1 'sudo qcom-sdr-switch-fw custom force'    # restart the modem with the custom firmware
 ssh -t user@172.16.42.1 'sudo qcom-sdr-switch-fw stock'     # back to the firmware from the modem partition
@@ -121,4 +121,4 @@ sudo python3 check_sandbox.py ping      # prints the control block and the task 
 ```
 
 The diagnostic channel of the modem (`/dev/wwan0qcdm0`, needed to put the modem
-into factory test mode) requires the kernel of `../nura/kernel` (patch 0003).
+into factory test mode) requires the kernel of `../nura/kernel` (patch 0002).

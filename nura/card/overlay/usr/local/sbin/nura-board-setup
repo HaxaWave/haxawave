@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # nura-board-setup - the settings of the phone this Nura runs on, chosen by the device tree. One card can be put into
 # either phone: the kernel, its modules and the initramfs are the same, the board is found by the first "compatible" of
-# the device tree and its profile read from /usr/share/nura/boards/<compatible>.conf (shell syntax):
+# the device tree and its profile read from /usr/share/qcom-sdr/boards/<compatible>.conf (the same file that sdrd reads; shell syntax):
 #   NURA_HOSTNAME   host name
 #   NURA_USB_IP     the phone's address on the USB network (a.b.c.1; the host gets a.b.c.2 by DHCP): every phone has its own, so
 #                   that scripts and ssh aliases tell them apart. Written to /etc/unudhcpd.conf, which the NetworkManager
@@ -20,7 +20,7 @@
 set -eu
 # NURA_ROOT: a prefix for every path, for testing on a copy of the tree
 R=${NURA_ROOT:-}
-BOARDS=$R/usr/share/nura/boards
+BOARDS=$R/usr/share/qcom-sdr/boards
 RUN=$R/run/nura-board
 mkdir -p "$RUN"
 COMPAT=$(tr '\0' '\n' < "$R/proc/device-tree/compatible" | head -n 1)

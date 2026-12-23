@@ -11,7 +11,7 @@ manifest.
 The thread is the executor of the DSP programs of `sdr/dsp/` (`sdrd` loads a
 program into the thread's scratch area and runs it with `CALL_FN`), so the
 sample stream no longer needs anything from a custom firmware build: not the
-`rf_sandbox` task, not the writable IMEM of `firmware/patches/0007`, not the
+`rf_sandbox` task, not the writable IMEM of `firmware/patches/0006`, not the
 88 MiB pool of `0003`. The `rf_sandbox` task stays what it was made for -
 development freedom - and can start the same thread without a restart
 (`hotpatch-apply --via-sandbox`).
@@ -225,7 +225,7 @@ counts only with a state file of this modem boot: a block left behind by a
 modem that died mid-program would otherwise look alive.
 
 **The second launcher: `--via-sandbox`** (`trampoline.c`, development only).
-On a firmware that has the `rf_sandbox` task (`firmware/patches/0007`), the
+On a firmware that has the `rf_sandbox` task (`firmware/patches/0006`), the
 thread can be started **without the FTM hook and without a modem restart**:
 the trampoline is loaded into the sandbox's scratch area and run with the
 sandbox's `CALL_FN`; it creates the thread from three addresses passed in

@@ -4,7 +4,7 @@
 # test_board_setup.sh - nura-board-setup on a copy of the tree (NURA_ROOT), with stubs for hostname and systemctl and a
 # fake device tree. Exit code 0 = every case behaved as it should.
 set -u
-HERE=$(cd "$(dirname "$0")" && pwd); S=$HERE/../overlay
+HERE=$(cd "$(dirname "$0")" && pwd); S=$HERE/../overlay; P=$HERE/../../rootfs/usr/share/qcom-sdr   # the board profiles are shared with sdrd
 X=$(mktemp -d); trap 'rm -rf "$X"' EXIT; mkdir -p "$X/bin"
 printf '#!/bin/sh\necho "hostname $*" >> "%s/calls"\n' "$X" > "$X/bin/hostname"
 printf '#!/bin/sh\necho "systemctl $*" >> "%s/calls"\n' "$X" > "$X/bin/systemctl"
@@ -15,7 +15,7 @@ printf '#!/bin/sh\necho "no EFS" >&2; exit 1\n' > "$X/bin/efs_fail"; chmod +x "$
 export NURA_EFS_TOOL=$X/bin/efs_ok
 fail=0
 run() { # name compat expected-rc [efs: ok|fail] [realdir]
-  local t=$X/$1; mkdir -p "$t/proc/device-tree" "$t/etc" "$t/run" "$t/var/lib" "$t/usr/share"; cp -r "$S/usr/share/nura" "$t/usr/share/"
+  local t=$X/$1; mkdir -p "$t/proc/device-tree" "$t/etc" "$t/run" "$t/var/lib" "$t/usr/share"; cp -r "$S/usr/share/nura" "$P" "$t/usr/share/"
   printf '%s\0qcom,msm8916\0' "$2" > "$t/proc/device-tree/compatible"
   [ "${5:-}" = realdir ] && mkdir -p "$t/var/lib/rmtfs"
   : > "$X/calls"
@@ -34,7 +34,7 @@ run unknown_board 'acme,phone' 1 ok
 run real_dir 'lg,c50' 1 ok realdir
 # the sound: the audio modules of the board are loaded unless the blacklist of the audio modules is on
 for case in on off; do
-  t=$X/audio_$case; mkdir -p "$t/proc/device-tree" "$t/etc/modprobe.d" "$t/run" "$t/var/lib/nura/efs/lg,c50" "$t/usr/share"; cp -r "$S/usr/share/nura" "$t/usr/share/"
+  t=$X/audio_$case; mkdir -p "$t/proc/device-tree" "$t/etc/modprobe.d" "$t/run" "$t/var/lib/nura/efs/lg,c50" "$t/usr/share"; cp -r "$S/usr/share/nura" "$P" "$t/usr/share/"
   printf 'lg,c50\0qcom,msm8916\0' > "$t/proc/device-tree/compatible"
   [ $case = off ] && : > "$t/etc/modprobe.d/blacklist-audio-unstable.conf"
   PATH=$X/bin:$PATH NURA_ROOT=$t sh "$S/usr/local/sbin/nura-board-setup" >/dev/null 2>&1
@@ -47,7 +47,7 @@ for case in on off; do
 done
 # the desktop settings of the board: each board gets its own set as a system database; the next boot changes nothing
 for c in 'lg,c50' 'longcheer,l8150'; do
-  t=$X/dc_$c; mkdir -p "$t/proc/device-tree" "$t/etc" "$t/run" "$t/var/lib/nura/efs/$c" "$t/usr/share"; cp -r "$S/usr/share/nura" "$t/usr/share/"
+  t=$X/dc_$c; mkdir -p "$t/proc/device-tree" "$t/etc" "$t/run" "$t/var/lib/nura/efs/$c" "$t/usr/share"; cp -r "$S/usr/share/nura" "$P" "$t/usr/share/"
   printf '%s\0qcom,msm8916\0' "$c" > "$t/proc/device-tree/compatible"
   : > "$X/calls"; PATH=$X/bin:$PATH NURA_ROOT=$t sh "$S/usr/local/sbin/nura-board-setup" >/dev/null 2>&1
   first=$(grep -c "^dconf update" "$X/calls"); : > "$X/calls"; PATH=$X/bin:$PATH NURA_ROOT=$t sh "$S/usr/local/sbin/nura-board-setup" >/dev/null 2>&1

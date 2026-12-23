@@ -1,7 +1,7 @@
 /*
  * trampoline.c - the second launcher of the worker thread: from the rf_sandbox task.
  *
- * Development only, for a firmware that has the rf_sandbox task (firmware/patches/0007).
+ * Development only, for a firmware that has the rf_sandbox task (firmware/patches/0006).
  * `hotpatch-apply --via-sandbox` loads this code into the sandbox's scratch area and runs it with
  * the sandbox's CALL_FN command, so the worker thread starts WITHOUT the FTM hook and WITHOUT a
  * modem restart. The thread it starts is the one stub.c starts on the FTM path (entry.c): once it

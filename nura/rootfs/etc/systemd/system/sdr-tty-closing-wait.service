@@ -7,7 +7,7 @@ After=sysinit.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /usr/local/sbin/tty_closing_wait.py /dev/ttyMSM0 65535
+ExecStart=/usr/bin/python3 /usr/local/sbin/tty_closing_wait /dev/ttyMSM0 65535
 
 [Install]
 WantedBy=multi-user.target

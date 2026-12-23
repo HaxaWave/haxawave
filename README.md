@@ -480,11 +480,11 @@ that this becomes the more common way.
 
 ## License
 
-GNU General Public License, version 3 (see `LICENSE`). Every source file carries
+GNU General Public License, version 3 (see `LICENSE`, the same text as `LICENSES/GPL-3.0-only.txt`). Every source file carries
 an SPDX identifier. Exceptions:
 
-- the patches to the Linux kernel in `nura/kernel/patches/` are GPL-2.0-only,
-  like the kernel itself (`LICENSES/GPL-2.0-only.txt`);
+- the patches to the Linux kernel (`nura/kernel/patches/`, `nura/*/kernel/patches/`) and the kernel module
+  `nura/kernel/modules/lm3632_bl` are GPL-2.0-only, like the kernel itself (`LICENSES/GPL-2.0-only.txt`);
 - `firmware/patches/`: the lines the patches add are GPL-3.0-only, the code they
   modify belongs to its owners;
 - `sdr/data/ccs_tune.bin` is register data taken from the stock modem firmware

@@ -122,7 +122,7 @@ Left, with the reason (the phones work):
   audio driver of this SoC (the reason of `nura-audio`).
 * `mdp5_irq_error_handler errors: 04000000` is the underrun of the DSI interface (INTF_1), seen at a screen wake-up with "No interconnect
   support may cause display underflows!": the display had no bus bandwidth vote (the Nura kernel has no Qualcomm interconnect driver, the
-  device tree no `interconnects`). The kernel of this card has both (nura/kernel, patch 0006).
+  device tree no `interconnects`). The kernel of this card has both (nura/kernel, patch 0005).
 * `l13: voltage operation not allowed`, `qcom_scm ... download mode`, `failed to parse smd edge`, `wcnss ... sysmon`, the audio codec's
   "MBHC btn detection disabled" (no headset button description), `bluetoothd` "default system config": not investigated further.
 * `gkr-pam` (login keyring) with every SSH login.
@@ -147,7 +147,7 @@ Two phones of the same model have two units, and a phone never finds the directo
 ## The board is chosen at boot
 
 `nura-board.service` runs `nura-board-setup`, which reads the first `compatible` of the device tree
-(`lg,c50`, `longcheer,l8150`) and its profile `/usr/share/nura/boards/<compatible>.conf`: the host name, the modules to load
+(`lg,c50`, `longcheer,l8150`) and its profile `/usr/share/qcom-sdr/boards/<compatible>.conf` (the one file per board; `sdrd` reads the other keys of it): the host name, the modules to load
 besides the ones the device tree asks for (`NURA_MODULES`; `NURA_AUDIO_MODULES` for the sound, loaded unless the audio blacklist is on:
 `nura-audio on|off|status`), the sets of desktop settings, and the phone's own address on the USB network (`NURA_USB_IP`, written to
 `/etc/unudhcpd.conf` and the NetworkManager profile of `usb0`: the Wileyfox `172.16.42.1`, the LG Leon `172.16.43.1`; the host gets `.2`). The modem's EFS is the phone's own (calibration, IMEI) and the EFS of another phone
@@ -156,8 +156,8 @@ works on those files (never on the eMMC partitions), and **when the EFS of this 
 rmtfs, which requires it, does not start**. `reboot-to-android` refuses on any
 other phone than the LG Leon.
 
-A new board: its device tree patch (`nura/<board>/kernel/patches/`), a profile in `overlay/usr/share/nura/boards/`, one in
-`rootfs/usr/share/qcom-sdr/boards/` (`PORTING.md`). Its EFS needs nothing: it is copied from the phone.
+A new board: its device tree patch (`nura/<board>/kernel/patches/`), and its profile in
+`rootfs/usr/share/qcom-sdr/boards/` (the `NURA_*` settings of the card and the keys of the sample stream, `PORTING.md`). Its EFS needs nothing: it is copied from the phone.
 
 ## The way back
 

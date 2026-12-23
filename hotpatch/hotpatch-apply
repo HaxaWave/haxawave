@@ -32,7 +32,7 @@ an IMEM mailbox; the thread maps it itself (entry.c).
 Two launchers, one thread (hotpatch/entry.c):
   FTM (default)         restart the modem, replace the body of FTM command 165 with the stub, send the
                         command through the diag port; the stub creates the thread.
-  --via-sandbox         only on a firmware with the rf_sandbox task (firmware/patches/0007), for
+  --via-sandbox         only on a firmware with the rf_sandbox task (firmware/patches/0006), for
                         development: no restart. The trampoline is loaded into the sandbox's scratch
                         area and run with the sandbox's CALL_FN command; it creates the thread. Only
                         the dead-code cave is written to.
@@ -66,7 +66,7 @@ CTRL_MAGIC   = 0x58424452   # 'RDBX'
 CMD_CALL_FN  = 29
 STATUS_IDLE, STATUS_DONE = 0, 1
 
-# the rf_sandbox task's IMEM table (firmware/patches/0007), read by --via-sandbox only
+# the rf_sandbox task's IMEM table (firmware/patches/0006), read by --via-sandbox only
 SBFR_TABLE, SBFR_MAGIC = 0x08600F00, 0x52464253   # 'SBFR'
 
 
@@ -153,12 +153,12 @@ def dt_window():
     reservation sits at a different address on every board (Wileyfox Swift: mpss@8e800000 -> 0x94000000; LG-H340n:
     mpss@86800000 -> 0x8c000000). It used to be a constant in the manifest, and a Wileyfox constant used on the LG
     pointed into ordinary RAM. Nothing here is a guess: the reservation is `no-map`, so Linux never touches it, and
-    the firmware images (74 - 88 MiB) end below its last 8 MiB (nura/*/kernel/patches/0004, 0005: 96 MiB)."""
+    the firmware images (74 - 88 MiB) end below its last 8 MiB (nura/*/kernel/patches/0101, 0202: 96 MiB)."""
     base, size, name = mpss_region()
     if size < MIN_MPSS_BYTES:
         raise WindowError("%s is %d MiB; the thread's window is the last 8 MiB of a reservation of at least %d MiB (the "
-                          "firmware image takes up to 88 MiB): enlarge it in the device tree (nura/*/kernel/patches/0004, "
-                          "0005 do that for the Wileyfox and the LG)" % (name, size >> 20, MIN_MPSS_BYTES >> 20))
+                          "firmware image takes up to 88 MiB): enlarge it in the device tree (nura/*/kernel/patches/0101, "
+                          "0202 do that for the LG and the Wileyfox)" % (name, size >> 20, MIN_MPSS_BYTES >> 20))
     return base + size - WINDOW_BYTES
 
 
@@ -583,7 +583,7 @@ def sandbox_ctrl(base):
     t = read_mem(SBFR_TABLE, 20)
     if t is None or struct.unpack("<I", t[:4])[0] != SBFR_MAGIC:
         sys.exit("--via-sandbox: no rf_sandbox task on this firmware (no SBFR table in IMEM): it exists on "
-                 "custom builds only (firmware/patches/0007). Use the FTM launcher.")
+                 "custom builds only (firmware/patches/0006). Use the FTM launcher.")
     _, version, ctrl_va, scratch_va, counter_va = struct.unpack("<5I", t)
     ctrl_pa = phys(ctrl_va, base)
     w = read_mem(ctrl_pa, 12)
@@ -724,12 +724,12 @@ def probe():
         os.close(os.open("/dev/mem", os.O_RDONLY | os.O_SYNC))
         line("/dev/mem", "readable")
     except OSError as e:
-        line("/dev/mem", "NOT readable (%s): run as root, kernel with permissive devmem (nura/kernel/patches/0002)" % e)
+        line("/dev/mem", "NOT readable (%s): run as root, kernel with permissive devmem (nura/kernel/patches/0001)" % e)
         todo.append("/dev/mem is not readable")
     line("DIAG port", ("present: " + QCDM_DEV) if os.path.exists(QCDM_DEV) else
-         "MISSING %s (nura/kernel/patches/0003, the modem must be running)" % QCDM_DEV)
+         "MISSING %s (nura/kernel/patches/0002, the modem must be running)" % QCDM_DEV)
     if not os.path.exists(QCDM_DEV):
-        todo.append("no %s (kernel patch 0003 / modem not running)" % QCDM_DEV)
+        todo.append("no %s (kernel patch 0002 / modem not running)" % QCDM_DEV)
 
     # firmware manifests: one per firmware image (the cave and the function addresses are firmware specific)
     matched = None
@@ -787,7 +787,7 @@ def main():
     ap.add_argument("--keep-service", action="store_true",
                     help="do not stop sdr-sdrd for the modem restart (used by the service's ExecStartPre)")
     ap.add_argument("--via-sandbox", action="store_true",
-                    help="start the thread from the rf_sandbox task (custom firmware with patches/0007 only): "
+                    help="start the thread from the rf_sandbox task (custom firmware with patches/0006 only): "
                          "no modem restart, no FTM hook")
     ap.add_argument("--no-restart", action="store_true",
                     help="do not restart the modem first (only right after the caller restarted it: the handler body "

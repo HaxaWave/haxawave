@@ -21,7 +21,7 @@ board profile), and ends with `verdict: READY` or a list of `TODO:` lines, each 
 
 | layer | what | where it lives | same on every phone? |
 |---|---|---|---|
-| **common** | kernel patches 0002 (`/dev/mem`) and 0003 (DIAG port), `hotpatch-apply`, the worker thread (`hotpatch/entry.c`), the DSP programs (`sdr/dsp`), `sdrd`, the SoapySDR driver, Phosphor, the start scripts | this repository | **yes, bit for bit** |
+| **common** | kernel patches 0001 (`/dev/mem`) and 0002 (DIAG port), `hotpatch-apply`, the worker thread (`hotpatch/entry.c`), the DSP programs (`sdr/dsp`), `sdrd`, the SoapySDR driver, Phosphor, the start scripts | this repository | **yes, bit for bit** |
 | **per firmware image** | where the functions the thread needs sit in the modem image, the dead-code cave, the IAT | a manifest directory `/usr/lib/hotpatch/<name>/`, one per image, chosen automatically by looking at the firmware in memory (fingerprint) | same for every phone that runs the same image |
 | **per board** | the memory map (device tree), the RF front end wiring, the RF card / EFS data | a kernel patch (DT), a board profile `/usr/share/qcom-sdr/boards/<DT compatible>.conf`, the phone's own EFS | no - declared per board |
 
@@ -65,7 +65,7 @@ How the board profile works: `sdrd` reads the DT `compatible` (`/proc/device-tre
 
 ## 4. Checklist for a new phone
 
-1. Kernel: the common patches 0002, 0003 + a DTS patch that enables the modem and reserves `mpss` >= 96 MiB `no-map`
+1. Kernel: the common patches 0001, 0002 + a DTS patch that enables the modem and reserves `mpss` >= 96 MiB `no-map`
    (copy `0101` as a template; a board whose device tree needs more, like the LG Leon, adds a second patch, `0102`). Check on the phone: `grep -i reserved /proc/iomem`.
 2. Keep the phone's **own** EFS and use its **own** factory firmware (`FIRMWARE=stock`).
 3. `sudo hotpatch-apply --probe` -> fix each `TODO`.
